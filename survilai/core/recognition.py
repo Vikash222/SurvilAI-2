@@ -1,128 +1,165 @@
-"""
-SurvilAI — Recognition Layer (Fixed)
-Problems fixed: #6, #8, #9, #10, #19, #22
+"""Core face similarity, embedding audit, and per-track quorum voting."""
 
-#6  — Har detection "aditya" ban jaati thi → strict cosine threshold
-#8  — Single frame se naam decide hota tha → voting system
-#9  — Do logon ko ek face samajh liya → per-track voting, not global
-#10 — Threshold normal cameras ke liye tha → top-angle adjusted
-#19 — Voting system nahi tha → VotingBuffer implement kiya
-#22 — DB audit nahi hua → embedding diversity check
-"""
 from __future__ import annotations
 
 import collections
-import numpy as np
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, Protocol
 
+import numpy as np
+
 from survilai.config import (
-    RECOGNITION_COSINE_THRESHOLD,
-    VOTING_WINDOW_FRAMES,
-    VOTING_MIN_VOTES,
     DISPLAY_MIN_CONFIDENCE,
+    RECOGNITION_COSINE_THRESHOLD,
+    VOTING_MIN_VOTES,
+    VOTING_WINDOW_FRAMES,
 )
 
 
-# ---------------------------------------------------------------------------
-# Data types
-# ---------------------------------------------------------------------------
-
 @dataclass(frozen=True)
 class RecognitionResult:
-    identity: str       # naam ya "unknown"
-    score: float        # cosine similarity (0–1)
-    confirmed: bool     # voting se confirm hua ya nahi (Problem #8, #19)
+    """Single-frame or voted recognition verdict."""
+
+    identity: str
+    score: float
+    confirmed: bool
 
 
-# ---------------------------------------------------------------------------
-# Cosine similarity utility
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class VoteSample:
+    """One per-frame observation pushed into a track's VotingBuffer."""
+
+    identity: str
+    person_id: Optional[int]
+    score: float
+
+
+@dataclass(frozen=True)
+class VoteVerdict:
+    """Aggregated quorum state for a tracked face."""
+
+    person_id: Optional[int]
+    identity: str
+    vote_count: int
+    mean_score: float
+    confirmed: bool
+    is_unknown_confirmed: bool
+
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    a = np.asarray(a, dtype=np.float32).reshape(-1)
-    b = np.asarray(b, dtype=np.float32).reshape(-1)
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    """Compute cosine similarity between two 1-D or flatten-compatible vectors."""
+    vec_a = np.asarray(a, dtype=np.float32).reshape(-1)
+    vec_b = np.asarray(b, dtype=np.float32).reshape(-1)
+    denom = float(np.linalg.norm(vec_a) * np.linalg.norm(vec_b))
     if denom == 0.0:
         return 0.0
-    return float(np.dot(a, b) / denom)
+    return float(np.dot(vec_a, vec_b) / denom)
 
-
-# ---------------------------------------------------------------------------
-# Problem #19 — VotingBuffer: frame-level voting per track
-# ---------------------------------------------------------------------------
 
 class VotingBuffer:
-    """
-    Problem #8 fix: Ek akeli frame mein blur, motion, partial face
-    kuch bhi ho sakta hai. System seedha us ek frame se naam bol deta tha.
+    """Per-track sliding-window quorum voter for known and unknown faces.
 
-    Problem #19 fix: 10–15 frames ki majority se naam decide hoga.
-    Ek frame ka galat result screen pe nahi aayega.
-
-    Har track_id ka apna alag VotingBuffer hoga (Problem #9 fix).
+    - Known identity confirms once the same non-None `person_id` achieves
+      `min_votes` within the sliding `window` and holds the strict plurality.
+    - Unknown identity (`person_id is None`) confirms only after
+      `unknown_min_votes` consecutive unknown observations so fleeting false
+      positives or brief partial frames never emit spurious `unknown_person`
+      events.
     """
 
     def __init__(
         self,
         window: int = VOTING_WINDOW_FRAMES,
         min_votes: int = VOTING_MIN_VOTES,
+        unknown_min_votes: int | None = None,
     ) -> None:
-        self.window = window
-        self.min_votes = min_votes
-        self._votes: collections.deque[str] = collections.deque(maxlen=window)
+        self.window = max(1, int(window))
+        self.min_votes = max(1, int(min_votes))
+        self.unknown_min_votes = (
+            max(1, int(unknown_min_votes))
+            if unknown_min_votes is not None
+            else max(self.min_votes + 1, min(self.window, 5))
+        )
+        self._votes: collections.deque[VoteSample] = collections.deque(maxlen=self.window)
+        self._consecutive_unknown = 0
 
-    def push(self, identity: str) -> None:
-        self._votes.append(identity)
+    def push(
+        self,
+        identity: str,
+        person_id: Optional[int] = None,
+        score: float = 0.0,
+    ) -> None:
+        """Record one frame observation for this track."""
+        normalized_name = identity or "Unknown"
+        is_unknown = person_id is None and normalized_name.lower() == "unknown"
+        if is_unknown:
+            self._consecutive_unknown += 1
+            sample = VoteSample("Unknown", None, float(score))
+        else:
+            self._consecutive_unknown = 0
+            key_pid = person_id if person_id is not None else hash(normalized_name)
+            sample = VoteSample(normalized_name, key_pid, float(score))
+        self._votes.append(sample)
 
-    def verdict(self) -> tuple[str, int, bool]:
-        """
-        Returns: (winning_identity, vote_count, is_confirmed)
-        is_confirmed = True sirf tab jab min_votes threshold puri ho.
-        """
+    def status(self) -> VoteVerdict:
+        """Return the current voted identity and confirmation status."""
         if not self._votes:
-            return "unknown", 0, False
+            return VoteVerdict(None, "Unknown", 0, 0.0, False, False)
 
-        counter = collections.Counter(self._votes)
-        top_identity, top_count = counter.most_common(1)[0]
+        # Group by (person_id, identity) so unknown competes fairly.
+        buckets: dict[tuple[Optional[int], str], list[float]] = collections.defaultdict(list)
+        for sample in self._votes:
+            buckets[(sample.person_id, sample.identity)].append(sample.score)
 
-        # "unknown" votes ko ignore karo jab real naam aa raha ho
-        if top_identity == "unknown" and len(counter) > 1:
-            for name, count in counter.most_common():
-                if name != "unknown":
-                    top_identity, top_count = name, count
-                    break
+        (top_pid, top_name), top_scores = max(
+            buckets.items(),
+            key=lambda item: (len(item[1]), float(np.mean(item[1]))),
+        )
+        top_count = len(top_scores)
+        mean_score = float(np.mean(top_scores))
 
-        confirmed = (
-            len(self._votes) >= self.window // 2  # buffer half-full ho
+        if top_pid is not None:
+            confirmed = top_count >= self.min_votes
+            return VoteVerdict(
+                person_id=top_pid,
+                identity=top_name,
+                vote_count=top_count,
+                mean_score=mean_score,
+                confirmed=confirmed,
+                is_unknown_confirmed=False,
+            )
+
+        unknown_confirmed = (
+            self._consecutive_unknown >= self.unknown_min_votes
             and top_count >= self.min_votes
         )
-        return top_identity, top_count, confirmed
+        return VoteVerdict(
+            person_id=None,
+            identity="Unknown",
+            vote_count=top_count,
+            mean_score=mean_score,
+            confirmed=unknown_confirmed,
+            is_unknown_confirmed=unknown_confirmed,
+        )
+
+    def verdict(self) -> tuple[str, int, bool]:
+        """Backward-compatible tuple view: (winning_identity, vote_count, confirmed)."""
+        v = self.status()
+        return v.identity, v.vote_count, v.confirmed
 
     def reset(self) -> None:
         self._votes.clear()
+        self._consecutive_unknown = 0
 
-
-# ---------------------------------------------------------------------------
-# Problem #22 — Embedding diversity audit
-# ---------------------------------------------------------------------------
 
 def audit_embeddings(embeddings: list[np.ndarray], max_similarity: float = 0.98) -> dict:
-    """
-    Database mein "aditya" ke kitne embeddings hain aur woh kitne diverse hain.
-
-    Agar sab ek hi angle se hain → bahut similar → generic ban jaate hain
-    → har unknown cheez "aditya" ban jaati hai.
-
-    Returns audit report dict.
-    """
+    """Check diversity and duplicate pairs across stored embeddings for one identity."""
     n = len(embeddings)
     if n == 0:
         return {"count": 0, "duplicates": 0, "recommendation": "No embeddings found"}
 
     duplicates = 0
     duplicate_pairs: list[tuple[int, int]] = []
-
     for i in range(n):
         for j in range(i + 1, n):
             sim = cosine_similarity(embeddings[i], embeddings[j])
@@ -131,14 +168,14 @@ def audit_embeddings(embeddings: list[np.ndarray], max_similarity: float = 0.98)
                 duplicate_pairs.append((i, j))
 
     diversity_score = 1.0 - (duplicates / max(1, n * (n - 1) / 2))
-
     rec = "OK"
     if diversity_score < 0.5:
-        rec = ("CRITICAL: Embeddings bahut similar hain. "
-               "Delete karke fresh registration karo — top-angle, "
-               "raat ke time, actual camera ke saamne.")
+        rec = (
+            "CRITICAL: Stored embeddings are nearly identical. "
+            "Re-enroll across different angles and lighting."
+        )
     elif diversity_score < 0.75:
-        rec = "WARNING: Aur diverse angles se register karo (low_light, top_angle)."
+        rec = "WARNING: Add more diverse angles and lighting samples."
 
     return {
         "count": n,
@@ -149,30 +186,10 @@ def audit_embeddings(embeddings: list[np.ndarray], max_similarity: float = 0.98)
     }
 
 
-# ---------------------------------------------------------------------------
-# Problem #6 — EmbeddingMatcher: strict threshold + "aditya" dominance fix
-# ---------------------------------------------------------------------------
-
 class EmbeddingMatcher:
-    """
-    Database se embedding match karo — strict cosine threshold ke saath.
-
-    Problem #6 fix:
-    - Threshold 0.42 (distance) → sirf genuine matches pass honge
-    - Agar koi bhi registered person match nahi karta → "unknown" return karo
-    - "aditya" ya koi bhi person ki generic/dominant embedding wali problem
-      threshold strictness se handle hoti hai
-
-    Problem #10 fix:
-    - Top-angle cameras pe same person ki embedding naturally thodi alag hoti hai
-    - Isliye threshold slightly relaxed (0.42 vs standard 0.45 distance)
-      lekin confidence score pe bhi filter lagaya hai
-    """
+    """In-memory cosine matcher used by legacy CLI/tests."""
 
     def __init__(self, database: dict[str, list[np.ndarray]]) -> None:
-        """
-        database: { "aditya": [emb1, emb2, ...], "rahul": [...], ... }
-        """
         self.database = database
 
     def identify(
@@ -180,16 +197,11 @@ class EmbeddingMatcher:
         query_embedding: np.ndarray,
         min_confidence: float = DISPLAY_MIN_CONFIDENCE,
     ) -> RecognitionResult:
-        """
-        Query embedding ko database se match karo.
-        Sirf tab naam do jab similarity genuinely high ho.
-        """
         if not self.database:
             return RecognitionResult("unknown", 0.0, False)
 
         best_name = "unknown"
         best_sim = 0.0
-
         for person_name, embeddings in self.database.items():
             for stored_emb in embeddings:
                 sim = cosine_similarity(query_embedding, stored_emb)
@@ -197,52 +209,35 @@ class EmbeddingMatcher:
                     best_sim = sim
                     best_name = person_name
 
-        # Problem #6 — Strict threshold: low similarity → unknown
-        # cosine_similarity 1.0 = perfect match, 0.0 = no match
-        # RECOGNITION_COSINE_THRESHOLD 0.42 distance = 0.58 similarity
-        similarity_threshold = 1.0 - RECOGNITION_COSINE_THRESHOLD
-
-        if best_sim < similarity_threshold:
+        if best_sim < RECOGNITION_COSINE_THRESHOLD:
             return RecognitionResult("unknown", best_sim, False)
 
-        # Problem #21 — Display filter: confirmed tab jab score bhi high ho
-        confirmed = best_sim >= min_confidence
-        return RecognitionResult(best_name, best_sim, confirmed)
+        return RecognitionResult(best_name, best_sim, best_sim >= min_confidence)
 
     def identify_with_voting(
         self,
         query_embedding: np.ndarray,
         voting_buffer: VotingBuffer,
     ) -> RecognitionResult:
-        """
-        Single-frame result ko voting buffer mein push karo.
-        Screen pe naam sirf tab aaye jab voting confirm kare.
-
-        Problem #8, #19 fix.
-        """
-        # Single frame result (may be wrong)
         frame_result = self.identify(query_embedding)
-
-        # Push to voting buffer
-        voting_buffer.push(frame_result.identity)
-
-        # Get majority verdict
-        verdict_name, vote_count, is_confirmed = voting_buffer.verdict()
-
-        # Return confirmed result only
+        pid = None if frame_result.identity == "unknown" else hash(frame_result.identity)
+        voting_buffer.push(frame_result.identity, person_id=pid, score=frame_result.score)
+        verdict = voting_buffer.status()
         return RecognitionResult(
-            identity=verdict_name if is_confirmed else "unknown",
-            score=frame_result.score,
-            confirmed=is_confirmed,
+            identity=verdict.identity if verdict.confirmed else "unknown",
+            score=verdict.mean_score if verdict.confirmed else frame_result.score,
+            confirmed=verdict.confirmed,
         )
 
 
-# ---------------------------------------------------------------------------
-# Safe placeholder (Phase 1 — jab recognition model ready nahi ho)
-# ---------------------------------------------------------------------------
+class Recognizer(Protocol):
+    """Legacy Phase 1 recognizer protocol."""
+
+    def identify(self, face_image) -> RecognitionResult: ...
+
 
 class RecognitionNotConfigured:
-    """Phase 1 placeholder — koi bhi match nahi karta, sab unknown."""
+    """Phase 1 placeholder recognizer."""
 
-    def identify(self, face_image) -> RecognitionResult:
+    def identify(self, _face_image) -> RecognitionResult:
         return RecognitionResult(identity="unknown", score=0.0, confirmed=False)

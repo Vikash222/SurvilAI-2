@@ -1,73 +1,162 @@
-# SurvilAI
+# SurvilAI-2
 
-Privacy-first, offline-capable AI CCTV security platform.
+Privacy-first, offline-capable local AI CCTV security and face-recognition platform.
 
-## Phase 1 — Local Vision Engine
+All video ingestion, face detection, embedding generation, tracking, and event storage run locally on your machine—no cloud face-recognition APIs, hosted databases, or external inference services are called at runtime.
 
-Phase 1 establishes the local computer-vision foundation for SurvilAI. The core runtime does not call OpenAI, Gemini, cloud face-recognition APIs, Firebase, Supabase, or other hosted AI services.
+---
 
-### Current Phase 1 flow
+## Architecture Overview
 
 ```text
-Webcam / Local Video
-        ↓
-   VideoSource
-        ↓
-   Face Detector
-        ↓
- Recognition Adapter
-        ↓
- Local Observation
+Webcam / Video / RTSP
+        │
+        ▼
+  CameraWorker (1 thread per enabled camera, auto-reconnect, motion + FPS pacing)
+        │
+        ├──▶ Annotated JPEG Ring ──▶ /video_feed/<id> (read-only MJPEG stream)
+        │
+        ▼
+  InsightFaceEngine (buffalo_l: SCRFD det_10g + 5-pt alignment + 512-D w600k_r50)
+        │              [Auto provider: CoreMLExecutionProvider → CPUExecutionProvider]
+        ▼
+  LiveRecognizer / FaceGallery (thread-safe 512-D SQLite gallery + top-2 margin gate)
+        │
+        ▼
+  CentroidTracker (IoU + centroid distance) → per-Track VotingBuffer quorum
+        │
+        ▼
+  SurvilDB (data/survilai.db) ──▶ Dashboard UI, Event Log & Snapshots
 ```
 
-### Included
+### Key Features
 
-- OpenCV video source abstraction
-- Local OpenCV face detection baseline
-- Pluggable recognition interface
-- Local cosine-similarity utility
-- Processing pipeline with bounding boxes and labels
-- CLI runner
-- Initial unit tests
+- **InsightFace (`buffalo_l`) Local Pipeline:** Uses `det_10g` (SCRFD + 5-point landmarks) and 5-point aligned `w600k_r50` ArcFace 512-D embeddings via ONNX Runtime (`CoreMLExecutionProvider` on macOS with automatic `CPUExecutionProvider` fallback).
+- **Background Camera Workers:** `CameraManager` and `CameraWorker` (`survilai/runtime/workers.py`) continuously monitor enabled cameras independently of browser tabs, with RTSP reconnect backoff and read-only MJPEG stream fan-out.
+- **Per-Track Quorum Voting & Cooldown:** `CentroidTracker` (`survilai/tracking/tracker.py`) isolates a dedicated `VotingBuffer` per face track, confirming both `known_person` (plurality quorum) and `unknown_person` (strict consecutive-frame confirmation) with configurable cooldown intervals.
+- **Operations Console & Live Visuals:** Neutral light/dark web console (`dashboard/`) featuring live camera rosters, per-camera worker FPS/track charts, gallery coverage readiness, an activity timeline, confidence distribution visuals, native `<dialog>` workflows, and enrolled image inspection.
+- **Local SQLite Persistence:** `SurvilDB` (`survildb/database.py`) stores cameras, people, 512-D embeddings, face image references, events, and audit logs locally in `data/survilai.db`.
 
-### Run locally
+---
+
+## Quick Start
+
+### 1. Environment Setup (Python 3.11+)
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\\Scripts\\activate
-pip install -r requirements.txt
-python run_phase1.py
+python3.11 -m venv .venv
+source .venv/bin/activate       # Windows: .venv\Scripts\activate
+pip install -r requirements-phase10.txt
 ```
 
-Press **q** to stop the displayed camera window.
+On first run, InsightFace loads the `buffalo_l` models from `~/.insightface/models/buffalo_l` (already cached locally after initial download).
 
-Use a local video file:
+### 2. Run the Dashboard
 
 ```bash
-python run_phase1.py --source ./data/test.mp4
+python run_dashboard.py
 ```
 
-### Architecture rule
+Or bind to all interfaces on port `5000`:
 
-The recognition implementation is intentionally an adapter. Phase 1 does **not** hide a third-party cloud API behind the interface. The next milestone is to implement SurvilAI's own local recognition model/pipeline and local gallery.
+```bash
+python -m dashboard.app
+```
 
-### Roadmap
+Open **http://127.0.0.1:5000** in your browser:
+1. Click **+ Add Camera** and enter a camera name and source (`0` for your local webcam, a video file path, or an `rtsp://...` URL).
+2. Click **+ Add Person** to create an identity, then click **Upload** to enroll 5–8 clear photos across angles and lighting conditions.
+3. Click **Manage** on any person to inspect or remove individual enrolled face images.
 
-- [x] Phase 1 architecture
-- [x] Local video source
-- [x] Local face detection baseline
-- [x] Recognition interface
-- [x] Local similarity utility
-- [ ] SurvilAI-owned recognition model
-- [ ] Local face enrollment/gallery
-- [ ] RTSP/ONVIF camera support
-- [ ] Multi-camera engine
-- [ ] Local event database
-- [ ] Dashboard
-- [ ] Alerts and rules
-- [ ] Enterprise edge architecture
+---
 
-## Commercialization note
+## CLI Tools
 
-Before any commercial release, all model weights, datasets, dependencies, and licenses must be reviewed for commercial use and redistribution. Privacy, retention, access control, and applicable data-protection requirements will be designed into later phases.
-# SurvilAI-2
+### Person Enrollment (`enroll_survil_person.py`)
+
+Enroll from saved photos into `data/survilai.db`:
+
+```bash
+python enroll_survil_person.py --name "Vikash" --roll 23CSE001 path/to/photo1.jpg path/to/photo2.jpg
+```
+
+Interactive webcam angle-guided enrollment (`SPACE` to capture, `Q` to quit):
+
+```bash
+python enroll_survil_person.py --name "Vikash" --source 0
+```
+
+Audit embedding diversity or upgrade legacy stored photos to 512-D embeddings:
+
+```bash
+python enroll_survil_person.py --name "Vikash" --audit
+python enroll_survil_person.py --name "Vikash" --reembed
+```
+
+### Database Inspection (`survildb.cli`)
+
+```bash
+python -m survildb.cli --db data/survilai.db camera Gate 0
+python -m survildb.cli --db data/survilai.db person Vikash
+python -m survildb.cli --db data/survilai.db events
+```
+
+---
+
+## Configuration (Environment Variables / `.env`)
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SURVILAI_ORT_PROVIDERS` | `CoreMLExecutionProvider,CPUExecutionProvider` | Comma-separated ONNX Runtime providers |
+| `SURVILAI_INSIGHTFACE_MODEL` | `buffalo_l` | InsightFace model pack name |
+| `SURVILAI_DET_SIZE` | `640` | SCRFD detection input size |
+| `SURVILAI_DET_CONFIDENCE` | `0.60` | Minimum face detection confidence |
+| `SURVILAI_FACE_MIN_SIZE` | `44` | Minimum face width/height in pixels |
+| `SURVILAI_MATCH_THRESHOLD` | `0.45` | Cosine similarity threshold for 512-D ArcFace matches |
+| `SURVILAI_MARGIN_THRESHOLD` | `0.06` | Required score gap between top-1 and top-2 identities |
+| `SURVILAI_QUALITY_THRESHOLD` | `0.20` | Minimum face crop quality score |
+| `SURVILAI_INFER_FPS` | `5.0` | Maximum AI inference rate per camera worker |
+| `SURVILAI_VOTING_WINDOW` | `7` | Sliding vote window length per track |
+| `SURVILAI_VOTING_MIN_VOTES` | `4` | Votes needed to confirm a known identity |
+| `SURVILAI_UNKNOWN_MIN_VOTES` | `5` | Consecutive unknown votes needed to emit `unknown_person` |
+| `SURVILAI_EVENT_COOLDOWN` | `30.0` | Seconds between repeated events per identity/track |
+| `SURVILAI_MOTION_ENABLED` | `1` | Skip idle-scene inference when no motion or active tracks exist |
+| `SURVILAI_SNAPSHOT_ENABLED` | `0` | Set to `1` to save annotated JPEG snapshots on events |
+| `SURVILAI_SNAPSHOT_DIR` | `snapshots` | Directory for saved event snapshots |
+| `SURVILAI_ENROLLMENT_DIR` | `my_photos` | Directory for uploaded enrollment images |
+
+---
+
+## Optional: Legacy Custom Model Training (`SurvilFaceNet`)
+
+The live dashboard uses `InsightFace (buffalo_l)` by default and does not require training. If you want to experiment with training the small standalone PyTorch baseline (`models/survil-face-v1.pt`):
+
+```bash
+pip install -r requirements-phase3.txt
+python train_survil_model.py --data data/faces --epochs 20
+python evaluate_survil_model.py --data data/faces --checkpoint models/survil-face-v1.pt
+```
+
+Dataset layout expects `data/faces/<person_name>/<image>.jpg` with at least 2 identities.
+
+---
+
+## Running Tests
+
+```bash
+pytest
+```
+
+Or check individual test suites under `tests/`:
+- `tests/test_dashboard.py` — Dashboard HTML/API endpoints
+- `tests/test_phase8_dashboard.py` — Camera and person management APIs
+- `tests/test_survildb.py` — SQLite persistence and audit logs
+- `tests/test_similarity.py` — Cosine similarity utility
+- `tests/test_live_recognition.py` — 512-D gallery matching, legacy row skipping, `VotingBuffer`, and `CentroidTracker`
+- `tests/test_runtime_workers.py` — Background `CameraWorker` event logging, cooldowns, MJPEG streaming, and enrollment reload
+
+---
+
+## Commercialization Note
+
+Before any commercial release, all model weights, datasets, dependencies, and licenses must be reviewed for commercial use and redistribution. Access controls, authentication, TLS, stream protection, retention policies, and privacy compliance must be configured before exposing the dashboard beyond localhost.

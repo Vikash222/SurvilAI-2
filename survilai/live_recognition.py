@@ -1,511 +1,481 @@
+"""InsightFace (buffalo_l) detection, 5-point alignment, and SQLite gallery matching."""
+
 from __future__ import annotations
 
 import logging
-import time
-from collections import defaultdict, deque
-from dataclasses import dataclass, field
+import os
+import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import torch
-import torch.nn.functional as F
 
 from survildb.database import SurvilDB
-from .model import SurvilFaceNet
+from survilai.config import (
+    CAMERA_EXCLUSION_ZONES,
+    DETECTION_CONFIDENCE_MIN,
+    FACE_ASPECT_RATIO_MAX,
+    FACE_ASPECT_RATIO_MIN,
+    FACE_MIN_SIZE_PX,
+    FACE_QUALITY_THRESHOLD,
+    RECOGNITION_COSINE_THRESHOLD,
+    RECOGNITION_MARGIN_THRESHOLD,
+)
 
 logger = logging.getLogger(__name__)
 
-# ──────────────────────────────────────────────
-# Data containers
-# ──────────────────────────────────────────────
+EMBEDDING_DIMENSION = 512
+
+
+def l2_normalize(vec: np.ndarray) -> np.ndarray:
+    """Return an L2-normalized float32 vector."""
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-12:
+        return arr
+    return arr / norm
+
+
+def resolve_ort_providers(preferred: Sequence[str] | None = None) -> list[str]:
+    """Select ONNX Runtime execution providers, preferring CoreML with CPU fallback."""
+    env_override = os.getenv("SURVILAI_ORT_PROVIDERS", "").strip()
+    if env_override:
+        desired = [item.strip() for item in env_override.split(",") if item.strip()]
+    elif preferred is not None:
+        desired = list(preferred)
+    else:
+        desired = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+
+    try:
+        import onnxruntime as ort
+
+        available = set(ort.get_available_providers())
+        resolved = [p for p in desired if p in available]
+    except Exception:
+        resolved = []
+
+    if "CPUExecutionProvider" not in resolved:
+        resolved.append("CPUExecutionProvider")
+    return resolved
+
+
+@dataclass(frozen=True)
+class DetectedFace:
+    """Validated face detection paired with its aligned 512-D embedding."""
+
+    bbox: tuple[int, int, int, int]
+    det_score: float
+    landmarks: dict[str, tuple[int, int]] | None
+    embedding: np.ndarray
+    quality: float
+
 
 @dataclass(frozen=True)
 class Match:
+    """Result of matching a face embedding against the enrolled gallery."""
+
     person_id: Optional[int]
     name: str
-    score: float          # 0–1, ensemble confidence
-    quality: float        # face-quality score 0–1
-    method: str = "ensemble"
+    score: float
+    quality: float
+    method: str = "arcface_cosine"
 
 
 @dataclass
 class GalleryEntry:
+    """Enrolled identity and its normalized 512-D face embeddings."""
+
     person_id: int
     name: str
-    mean_vec: np.ndarray          # L2-normalised centroid
-    all_vecs: List[np.ndarray]    # every stored embedding
-    cov_inv: Optional[np.ndarray] = None   # for Mahalanobis (set after build)
-    adaptive_threshold: float = 0.72
+    mean_vec: np.ndarray
+    all_vecs: List[np.ndarray]
 
-
-# ──────────────────────────────────────────────
-# Quality assessment
-# ──────────────────────────────────────────────
 
 class FaceQualityEstimator:
-    """Lightweight, no-model quality filter."""
+    """Lightweight sharpness, exposure, and contrast filter on face crops."""
 
-    def __call__(self, face_gray: np.ndarray) -> float:
-        """Return quality score in [0, 1].  Rejects blur, extreme exposure."""
-        # Sharpness via Laplacian variance (higher = sharper)
-        lap_var = cv2.Laplacian(face_gray, cv2.CV_64F).var()
-        sharpness = float(np.clip(lap_var / 500.0, 0.0, 1.0))   # 500 = empirical good-frame ref
+    def __call__(self, face_bgr_or_gray: np.ndarray) -> float:
+        if face_bgr_or_gray is None or face_bgr_or_gray.size == 0:
+            return 0.0
+        gray = (
+            cv2.cvtColor(face_bgr_or_gray, cv2.COLOR_BGR2GRAY)
+            if face_bgr_or_gray.ndim == 3
+            else face_bgr_or_gray
+        )
+        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        sharpness = float(np.clip(lap_var / 350.0, 0.0, 1.0))
 
-        # Exposure: penalise near-black or near-white means
-        mean_px = face_gray.mean() / 255.0
-        exposure = 1.0 - abs(mean_px - 0.5) * 2.0               # peaks at 0.5 (mid-grey)
+        mean_px = float(gray.mean()) / 255.0
+        exposure = max(0.0, 1.0 - abs(mean_px - 0.5) * 2.0)
 
-        # Contrast: std dev of pixel intensities
-        contrast = float(np.clip(face_gray.std() / 64.0, 0.0, 1.0))  # 64 = reasonable std
-
-        quality = 0.50 * sharpness + 0.30 * exposure + 0.20 * contrast
+        contrast = float(np.clip(float(gray.std()) / 56.0, 0.0, 1.0))
+        quality = 0.50 * sharpness + 0.25 * exposure + 0.25 * contrast
         return float(np.clip(quality, 0.0, 1.0))
 
 
-# ──────────────────────────────────────────────
-# Preprocessing
-# ──────────────────────────────────────────────
+class InsightFaceEngine:
+    """Thread-safe lazy singleton wrapper around InsightFace (buffalo_l)."""
 
-class FacePreprocessor:
-    """CLAHE + z-score — far more robust than raw /255."""
-
-    def __init__(self, target_size: int = 112):
-        self.target_size = target_size
-        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-
-    def __call__(self, face: np.ndarray) -> Tuple[torch.Tensor, np.ndarray]:
-        """Returns (tensor [1,1,H,W] float32), gray uint8 for quality check."""
-        gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY) if face.ndim == 3 else face.copy()
-        gray = cv2.resize(gray, (self.target_size, self.target_size),
-                          interpolation=cv2.INTER_AREA)
-        enhanced = self.clahe.apply(gray)
-
-        # z-score normalisation per image
-        arr = enhanced.astype(np.float32)
-        mu, sigma = arr.mean(), arr.std() + 1e-6
-        arr = (arr - mu) / sigma
-
-        tensor = torch.from_numpy(arr)[None, None]   # (1,1,H,W)
-        return tensor, gray
-
-
-# ──────────────────────────────────────────────
-# Temporal vote buffer
-# ──────────────────────────────────────────────
-
-class TemporalSmoother:
-    """Sliding-window majority vote with score averaging."""
-
-    def __init__(self, window: int = 7, min_votes: int = 4):
-        self.window = window
-        self.min_votes = min_votes
-        self._buf: Deque[Match] = deque(maxlen=window)
-
-    def push(self, match: Match) -> Match:
-        self._buf.append(match)
-        return self._decide()
-
-    def _decide(self) -> Match:
-        if len(self._buf) < self.min_votes:
-            return self._buf[-1]
-
-        # Count votes per person_id
-        vote_scores: Dict[Optional[int], List[float]] = defaultdict(list)
-        vote_names: Dict[Optional[int], str] = {}
-        for m in self._buf:
-            vote_scores[m.person_id].append(m.score)
-            vote_names[m.person_id] = m.name
-
-        # Winner = most votes, ties broken by mean score
-        winner_id = max(
-            vote_scores,
-            key=lambda pid: (len(vote_scores[pid]), np.mean(vote_scores[pid]))
+    def __init__(
+        self,
+        model_name: str | None = None,
+        det_size: tuple[int, int] | None = None,
+        det_confidence: float | None = None,
+        min_face_size: int | None = None,
+        providers: Sequence[str] | None = None,
+    ) -> None:
+        self.model_name = model_name or os.getenv("SURVILAI_INSIGHTFACE_MODEL", "buffalo_l")
+        env_det_size = int(os.getenv("SURVILAI_DET_SIZE", "640"))
+        self.det_size = det_size or (env_det_size, env_det_size)
+        self.det_confidence = (
+            det_confidence
+            if det_confidence is not None
+            else float(os.getenv("SURVILAI_DET_CONFIDENCE", str(DETECTION_CONFIDENCE_MIN)))
         )
-        mean_score = float(np.mean(vote_scores[winner_id]))
-        return Match(
-            person_id=winner_id,
-            name=vote_names[winner_id],
-            score=mean_score,
-            quality=self._buf[-1].quality,
-            method="temporal_vote",
+        self.min_face_size = (
+            min_face_size
+            if min_face_size is not None
+            else int(os.getenv("SURVILAI_FACE_MIN_SIZE", str(FACE_MIN_SIZE_PX)))
+        )
+        self.requested_providers = list(providers) if providers is not None else None
+        self.active_providers: list[str] = []
+
+        self._lock = threading.Lock()
+        self._app = None
+        self._quality = FaceQualityEstimator()
+
+    def _ensure_loaded(self) -> None:
+        if self._app is not None:
+            return
+        with self._lock:
+            if self._app is not None:
+                return
+            from insightface.app import FaceAnalysis
+
+            providers = resolve_ort_providers(self.requested_providers)
+            try:
+                app = self._build_face_analysis(FaceAnalysis, providers)
+                self.active_providers = providers
+            except Exception as exc:
+                if providers != ["CPUExecutionProvider"]:
+                    logger.warning(
+                        "Failed to initialize InsightFace with %s (%s); falling back to CPUExecutionProvider",
+                        providers,
+                        exc,
+                    )
+                    cpu_only = ["CPUExecutionProvider"]
+                    app = self._build_face_analysis(FaceAnalysis, cpu_only)
+                    self.active_providers = cpu_only
+                else:
+                    raise
+            self._app = app
+            logger.info(
+                "Loaded InsightFace model=%s providers=%s det_size=%s",
+                self.model_name,
+                self.active_providers,
+                self.det_size,
+            )
+
+    def _build_face_analysis(self, face_analysis_cls, providers: list[str]):
+        app = face_analysis_cls(
+            name=self.model_name,
+            allowed_modules=["detection", "recognition"],
+            providers=providers,
+        )
+        app.prepare(ctx_id=0, det_size=self.det_size, det_thresh=self.det_confidence)
+        return app
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._app is not None
+
+    def warmup(self) -> None:
+        """Load the InsightFace models eagerly."""
+        self._ensure_loaded()
+
+    def detect_and_embed(
+        self,
+        frame_bgr: np.ndarray,
+        camera_id: str = "",
+    ) -> list[DetectedFace]:
+        """Detect faces, enforce geometry/landmark/zone filters, and return 512-D embeddings."""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return []
+
+        self._ensure_loaded()
+        with self._lock:
+            raw_faces = self._app.get(frame_bgr)
+
+        fh, fw = frame_bgr.shape[:2]
+        zones = CAMERA_EXCLUSION_ZONES.get(camera_id, [])
+        results: list[DetectedFace] = []
+
+        for face in raw_faces:
+            score = float(getattr(face, "det_score", 0.0))
+            if score < self.det_confidence:
+                continue
+
+            bbox = np.asarray(face.bbox, dtype=np.int32)
+            x1 = max(0, int(bbox[0]))
+            y1 = max(0, int(bbox[1]))
+            x2 = min(fw, int(bbox[2]))
+            y2 = min(fh, int(bbox[3]))
+            w, h = x2 - x1, y2 - y1
+            if w < self.min_face_size or h < self.min_face_size:
+                continue
+
+            aspect_ratio = w / float(h)
+            if not (FACE_ASPECT_RATIO_MIN <= aspect_ratio <= FACE_ASPECT_RATIO_MAX):
+                continue
+
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            if any(zone.contains(cx, cy) for zone in zones):
+                continue
+
+            kps = getattr(face, "kps", None)
+            if kps is None or len(kps) < 5:
+                continue
+            kps_int = np.asarray(kps, dtype=np.int32)
+            landmarks = {
+                "left_eye": (int(kps_int[0][0]), int(kps_int[0][1])),
+                "right_eye": (int(kps_int[1][0]), int(kps_int[1][1])),
+                "nose": (int(kps_int[2][0]), int(kps_int[2][1])),
+                "mouth_l": (int(kps_int[3][0]), int(kps_int[3][1])),
+                "mouth_r": (int(kps_int[4][0]), int(kps_int[4][1])),
+            }
+
+            emb = getattr(face, "normed_embedding", None)
+            if emb is None:
+                raw_emb = getattr(face, "embedding", None)
+                if raw_emb is None:
+                    continue
+                emb = raw_emb
+            embedding = l2_normalize(emb)
+            if embedding.size != EMBEDDING_DIMENSION:
+                continue
+
+            crop = frame_bgr[y1:y2, x1:x2]
+            quality = self._quality(crop)
+
+            results.append(
+                DetectedFace(
+                    bbox=(x1, y1, x2, y2),
+                    det_score=score,
+                    landmarks=landmarks,
+                    embedding=embedding,
+                    quality=quality,
+                )
+            )
+
+        return results
+
+    def embed_primary_face(self, image_bgr: np.ndarray) -> Optional[DetectedFace]:
+        """Return the largest valid face in an enrollment image, or None if none detected."""
+        faces = self.detect_and_embed(image_bgr)
+        if not faces:
+            return None
+        return max(
+            faces,
+            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
         )
 
-    def reset(self) -> None:
-        self._buf.clear()
-
-
-# ──────────────────────────────────────────────
-# Core recognizer
-# ──────────────────────────────────────────────
 
 class LiveRecognizer:
-    """
-    Ensemble face recognizer targeting 85–90 % confidence on clean frames.
-
-    Improvements over baseline
-    --------------------------
-    * CLAHE + z-score preprocessing
-    * Quality gate — skips blurry / over-/under-exposed frames
-    * Per-person centroid embedding (mean of all stored vectors)
-    * Ensemble score: cosine + euclidean + Mahalanobis (when ≥3 embeddings)
-    * Margin enforcement: top-1 vs top-2 gap must exceed `margin_threshold`
-    * Adaptive per-class threshold derived from intra-class variance
-    * Temporal sliding-window vote (7 frames, 4 votes needed)
-    * Optional FAISS ANN index for large galleries (>500 identities)
-    """
+    """Thread-safe SQLite gallery matcher backed by InsightFace (buffalo_l)."""
 
     def __init__(
         self,
         db: SurvilDB,
-        checkpoint: str | Path,
-        threshold: float = 0.72,
-        quality_threshold: float = 0.45,
-        margin_threshold: float = 0.08,
-        temporal_window: int = 7,
-        use_faiss: bool = False,
-    ):
+        checkpoint: str | Path = "",
+        threshold: float | None = None,
+        quality_threshold: float | None = None,
+        margin_threshold: float | None = None,
+        engine: InsightFaceEngine | None = None,
+    ) -> None:
         self.db = db
-        self.base_threshold = float(threshold)
-        self.quality_threshold = float(quality_threshold)
-        self.margin_threshold = float(margin_threshold)
-        self.use_faiss = use_faiss
-
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = (
-            SurvilFaceNet.from_checkpoint(str(checkpoint), map_location=str(self.device))
-            .to(self.device)
+        self.checkpoint = str(checkpoint)
+        self.embedding_dim = EMBEDDING_DIMENSION
+        self.threshold = (
+            float(threshold)
+            if threshold is not None
+            else float(os.getenv("SURVILAI_MATCH_THRESHOLD", str(RECOGNITION_COSINE_THRESHOLD)))
         )
-        self.model.eval()
-        logger.info("Model loaded on %s", self.device)
-
-        self.preprocessor = FacePreprocessor()
-        self.quality_estimator = FaceQualityEstimator()
-        self.smoother = TemporalSmoother(window=temporal_window, min_votes=temporal_window // 2 + 1)
-
-        self.gallery: List[GalleryEntry] = []
-        self._faiss_index = None
-        self._faiss_id_map: List[int] = []   # faiss row → gallery index
+        self.quality_threshold = (
+            float(quality_threshold)
+            if quality_threshold is not None
+            else float(os.getenv("SURVILAI_QUALITY_THRESHOLD", str(FACE_QUALITY_THRESHOLD)))
+        )
+        self.margin_threshold = (
+            float(margin_threshold)
+            if margin_threshold is not None
+            else float(os.getenv("SURVILAI_MARGIN_THRESHOLD", str(RECOGNITION_MARGIN_THRESHOLD)))
+        )
+        self.engine = engine or InsightFaceEngine()
+        self._gallery_lock = threading.RLock()
+        self.gallery: list[GalleryEntry] = []
+        self.legacy_embedding_count = 0
 
         self.reload_gallery()
 
-    # ── Gallery management ──────────────────────────────────────────────
-
     def reload_gallery(self) -> None:
-        self.gallery.clear()
-        self.smoother.reset()
-
+        """Reload active 512-D embeddings from SQLite without disrupting active readers."""
         with self.db.connect() as conn:
             rows = conn.execute(
-                """SELECT p.id, p.name, e.embedding, e.dimension
-                   FROM people p
-                   JOIN face_embeddings e ON e.person_id = p.id
-                   WHERE p.active = 1
-                   ORDER BY p.id"""
+                """
+                SELECT p.id, p.name, e.embedding, e.dimension
+                FROM people p
+                JOIN face_embeddings e ON e.person_id = p.id
+                WHERE p.active = 1
+                ORDER BY p.id, e.id
+                """
             ).fetchall()
 
-        # Group by person
-        person_vecs: Dict[int, Tuple[str, List[np.ndarray]]] = {}
+        person_vecs: dict[int, tuple[str, list[np.ndarray]]] = {}
+        legacy_count = 0
+
         for row in rows:
-            vec = np.frombuffer(row["embedding"], dtype=np.float32).copy()
-            if vec.size != int(row["dimension"]):
-                logger.warning("Embedding dimension mismatch for person %s — skipped", row["id"])
+            dim = int(row["dimension"])
+            if dim != self.embedding_dim:
+                legacy_count += 1
                 continue
-            vec = self._l2_norm(vec)
+            vec = np.frombuffer(row["embedding"], dtype=np.float32).copy()
+            if vec.size != self.embedding_dim:
+                legacy_count += 1
+                continue
+            vec = l2_normalize(vec)
             pid = int(row["id"])
             if pid not in person_vecs:
                 person_vecs[pid] = (str(row["name"]), [])
             person_vecs[pid][1].append(vec)
 
+        new_gallery: list[GalleryEntry] = []
         for pid, (name, vecs) in person_vecs.items():
-            mean_vec = self._l2_norm(np.mean(vecs, axis=0))
-            entry = GalleryEntry(
-                person_id=pid,
-                name=name,
-                mean_vec=mean_vec,
-                all_vecs=vecs,
+            mean_vec = l2_normalize(np.mean(vecs, axis=0))
+            new_gallery.append(
+                GalleryEntry(
+                    person_id=pid,
+                    name=name,
+                    mean_vec=mean_vec,
+                    all_vecs=vecs,
+                )
             )
-            # Fixed recognition threshold.
-            # Adaptive threshold was producing 1.0000 and rejecting
-            # valid live matches with scores around 0.60-0.70.
-            entry.adaptive_threshold = self.base_threshold
 
-            # Mahalanobis inverse-covariance (needs ≥ d+1 samples, min 3)
-            if len(vecs) >= 3:
-                mat = np.stack(vecs)   # (N, D)
-                cov = np.cov(mat, rowvar=False) + 1e-6 * np.eye(mat.shape[1])
-                try:
-                    entry.cov_inv = np.linalg.inv(cov)
-                except np.linalg.LinAlgError:
-                    entry.cov_inv = None
+        with self._gallery_lock:
+            self.gallery = new_gallery
+            self.legacy_embedding_count = legacy_count
 
-            self.gallery.append(entry)
-
-        logger.info("Gallery loaded: %d identities, %d total embeddings",
-                    len(self.gallery), sum(len(e.all_vecs) for e in self.gallery))
-
-        if self.use_faiss and self.gallery:
-            self._build_faiss()
-
-    def _build_faiss(self) -> None:
-        try:
-            import faiss  # optional dependency
-            dim = self.gallery[0].mean_vec.size
-            index = faiss.IndexFlatIP(dim)  # inner-product on normalised vecs = cosine
-            vecs = np.stack([e.mean_vec for e in self.gallery]).astype(np.float32)
-            index.add(vecs)
-            self._faiss_index = index
-            self._faiss_id_map = list(range(len(self.gallery)))
-            logger.info("FAISS index built (%d vectors, dim %d)", len(self.gallery), dim)
-        except ImportError:
-            logger.warning("faiss not installed — falling back to linear scan")
-            self._faiss_index = None
-
-    # ── Embedding ───────────────────────────────────────────────────────
-
-    @staticmethod
-    def _l2_norm(v: np.ndarray) -> np.ndarray:
-        return v / max(float(np.linalg.norm(v)), 1e-12)
-
-    @torch.inference_mode()
-    def embed(self, face: np.ndarray) -> Tuple[np.ndarray, float]:
-        """Return (L2-normalised embedding, quality_score)."""
-        tensor, gray = self.preprocessor(face)
-        quality = self.quality_estimator(gray)
-
-        tensor = tensor.to(self.device)
-        vec = self.model(tensor, classify=False)[0].cpu().numpy().astype(np.float32)
-        return self._l2_norm(vec), quality
-
-    # ── Scoring ─────────────────────────────────────────────────────────
-
-    def _cosine(self, q: np.ndarray, g: np.ndarray) -> float:
-        return float(np.dot(q, g))   # both L2-normalised
-
-    def _euclidean_sim(self, q: np.ndarray, g: np.ndarray) -> float:
-        dist = float(np.linalg.norm(q - g))
-        return float(np.exp(-dist))  # maps [0, ∞) → (0, 1]
-
-    def _mahalanobis_sim(
-        self, q: np.ndarray, entry: GalleryEntry
-    ) -> Optional[float]:
-        if entry.cov_inv is None:
-            return None
-        diff = q - entry.mean_vec
-        mah2 = float(diff @ entry.cov_inv @ diff)
-        return float(np.exp(-0.5 * mah2))
-
-    def _ensemble_score(self, query: np.ndarray, entry: GalleryEntry) -> float:
-        cos = self._cosine(query, entry.mean_vec)
-        euc = self._euclidean_sim(query, entry.mean_vec)
-        mah = self._mahalanobis_sim(query, entry)
-
-        if mah is not None:
-            # All three: 50 % cosine, 30 % euclidean, 20 % Mahalanobis
-            score = 0.50 * cos + 0.30 * euc + 0.20 * mah
-        else:
-            score = 0.60 * cos + 0.40 * euc
-        return float(np.clip(score, 0.0, 1.0))
-
-    # ── Matching ─────────────────────────────────────────────────────────
-
-    def _linear_match(self, query: np.ndarray) -> Tuple[GalleryEntry, float, float]:
-        """Return (best_entry, best_score, second_best_score)."""
-        scores = [(e, self._ensemble_score(query, e)) for e in self.gallery]
-        scores.sort(key=lambda x: x[1], reverse=True)
-        best_entry, best_score = scores[0]
-        second_score = scores[1][1] if len(scores) > 1 else 0.0
-        return best_entry, best_score, second_score
-
-    def _faiss_match(self, query: np.ndarray) -> Tuple[GalleryEntry, float, float]:
-        q = query[None].astype(np.float32)
-        k = min(2, len(self.gallery))
-        sims, idxs = self._faiss_index.search(q, k)
-        best_entry = self.gallery[int(idxs[0][0])]
-        best_score = float(sims[0][0])
-        second_score = float(sims[0][1]) if k > 1 else 0.0
-        # Re-score with full ensemble for top candidate
-        best_score = self._ensemble_score(query, best_entry)
-        return best_entry, best_score, second_score
-
-    def match(self, face: np.ndarray) -> Match:
-        """
-        Main recognition entry point with detailed debug output.
-        """
-
-        if not self.gallery:
-            print("[RECOGNITION DEBUG] Gallery is EMPTY", flush=True)
-            return Match(None, "Unknown", 0.0, 0.0, "no_gallery")
-
-        query, quality = self.embed(face)
-
-        print(
-            f"[RECOGNITION DEBUG] quality={quality:.3f} "
-            f"quality_threshold={self.quality_threshold:.3f}",
-            flush=True,
+        if legacy_count:
+            logger.warning(
+                "Skipped %d legacy non-%dD face embeddings in SQLite; re-enroll or run re-indexing",
+                legacy_count,
+                self.embedding_dim,
+            )
+        logger.info(
+            "Gallery loaded: %d identities, %d embeddings (dim=%d)",
+            len(new_gallery),
+            sum(len(e.all_vecs) for e in new_gallery),
+            self.embedding_dim,
         )
 
-        # ── Quality gate ──────────────────────────────────────────────
+    def embed_image(self, image_bgr: np.ndarray) -> Optional[DetectedFace]:
+        """Detect, align, and embed the primary face in an uploaded or CLI photo."""
+        return self.engine.embed_primary_face(image_bgr)
+
+    def match_embedding(self, embedding: np.ndarray, quality: float = 1.0) -> Match:
+        """Match a normalized 512-D embedding against the thread-safe gallery."""
         if quality < self.quality_threshold:
-            print(
-                "[RECOGNITION DEBUG] REJECTED: quality gate",
-                flush=True,
-            )
-            last = self.smoother._buf[-1] if self.smoother._buf else None
-            return last or Match(
-                None,
-                "Unknown",
-                0.0,
-                quality,
-                "quality_rejected",
-            )
+            return Match(None, "Unknown", 0.0, quality, "quality_rejected")
 
-        # ── Retrieve best match ───────────────────────────────────────
-        if self._faiss_index is not None:
-            entry, score, second_score = self._faiss_match(query)
-        else:
-            entry, score, second_score = self._linear_match(query)
+        query = l2_normalize(embedding)
+        if query.size != self.embedding_dim:
+            return Match(None, "Unknown", 0.0, quality, "dimension_mismatch")
 
-        margin = score - second_score
+        with self._gallery_lock:
+            gallery = list(self.gallery)
 
-        print(
-            f"[RECOGNITION DEBUG] name={entry.name} "
-            f"score={score:.4f} "
-            f"adaptive_threshold={entry.adaptive_threshold:.4f} "
-            f"second={second_score:.4f} "
-            f"margin={margin:.4f}",
-            flush=True,
-        )
+        if not gallery:
+            return Match(None, "Unknown", 0.0, quality, "no_gallery")
 
-        # ── Decision ──────────────────────────────────────────────────
-        if margin < self.margin_threshold and len(self.gallery) > 1:
-            print(
-                "[RECOGNITION DEBUG] REJECTED: margin",
-                flush=True,
-            )
-            raw = Match(
-                None,
-                "Unknown",
-                score,
-                quality,
-                "margin_rejected",
-            )
+        scores: list[tuple[GalleryEntry, float]] = []
+        for entry in gallery:
+            centroid_sim = float(np.dot(query, entry.mean_vec))
+            best_exemplar = max(float(np.dot(query, vec)) for vec in entry.all_vecs)
+            blended = 0.5 * centroid_sim + 0.5 * best_exemplar
+            scores.append((entry, float(np.clip(blended, -1.0, 1.0))))
 
-        elif score < entry.adaptive_threshold:
-            print(
-                "[RECOGNITION DEBUG] REJECTED: similarity threshold",
-                flush=True,
-            )
-            raw = Match(
-                None,
-                "Unknown",
-                score,
-                quality,
-                "score_rejected",
-            )
+        scores.sort(key=lambda item: item[1], reverse=True)
+        best_entry, best_score = scores[0]
+        second_score = scores[1][1] if len(scores) > 1 else -1.0
+        margin = best_score - second_score
 
-        else:
-            print(
-                f"[RECOGNITION DEBUG] ACCEPTED: {entry.name}",
-                flush=True,
-            )
-            raw = Match(
-                entry.person_id,
-                entry.name,
-                score,
-                quality,
-                "ensemble",
-            )
+        if len(gallery) > 1 and margin < self.margin_threshold:
+            return Match(None, "Unknown", best_score, quality, "margin_rejected")
 
-        # ── Temporal smoothing ────────────────────────────────────────
-        result = self.smoother.push(raw)
-
-        print(
-            f"[RECOGNITION DEBUG] FINAL={result.name} "
-            f"score={result.score:.4f} method={result.method}",
-            flush=True,
-        )
-
-        return result
-
-    # ── Batch convenience ────────────────────────────────────────────────
-
-    def match_batch(self, faces: List[np.ndarray]) -> List[Match]:
-        """Process a list of face crops (e.g. all detections in one frame)."""
-        return [self.match(f) for f in faces]
-class TemporalSmoother:
-    """Sliding-window temporal smoothing for face recognition."""
-
-    def __init__(self, window: int = 7, min_votes: int = 4):
-        self.window = window
-        self.min_votes = min_votes
-        self._buf: Deque[Match] = deque(maxlen=window)
-
-    def push(self, match: Match) -> Match:
-        self._buf.append(match)
-        return self._decide()
-
-    def _decide(self) -> Match:
-        if not self._buf:
-            return Match(
-                None,
-                "Unknown",
-                0.0,
-                0.0,
-                "temporal_empty",
-            )
-
-        # --------------------------------------------------
-        # IMPORTANT:
-        # Unknown should NOT compete equally with known IDs.
-        # --------------------------------------------------
-        known_matches = [
-            m for m in self._buf
-            if m.person_id is not None
-        ]
-
-        # If current frame is a confident known match,
-        # prefer it when enough known evidence exists.
-        if len(known_matches) >= self.min_votes:
-            vote_scores: Dict[int, List[float]] = defaultdict(list)
-            vote_names: Dict[int, str] = {}
-
-            for m in known_matches:
-                vote_scores[m.person_id].append(m.score)
-                vote_names[m.person_id] = m.name
-
-            winner_id = max(
-                vote_scores,
-                key=lambda pid: (
-                    len(vote_scores[pid]),
-                    np.mean(vote_scores[pid]),
-                ),
-            )
-
-            mean_score = float(np.mean(vote_scores[winner_id]))
-
-            return Match(
-                person_id=winner_id,
-                name=vote_names[winner_id],
-                score=mean_score,
-                quality=self._buf[-1].quality,
-                method="temporal_vote",
-            )
-
-        # --------------------------------------------------
-        # Not enough known votes:
-        # trust the latest recognition result.
-        # --------------------------------------------------
-        latest = self._buf[-1]
+        if best_score < self.threshold:
+            return Match(None, "Unknown", best_score, quality, "score_rejected")
 
         return Match(
-            person_id=latest.person_id,
-            name=latest.name,
-            score=latest.score,
-            quality=latest.quality,
-            method="temporal_latest",
+            best_entry.person_id,
+            best_entry.name,
+            best_score,
+            quality,
+            "arcface_cosine",
         )
 
-    def reset(self) -> None:
-        self._buf.clear()
+    def recognize_frame(
+        self,
+        frame_bgr: np.ndarray,
+        camera_id: str = "",
+    ) -> list[tuple[DetectedFace, Match]]:
+        """Detect all valid faces in a frame and match each against the gallery."""
+        detections = self.engine.detect_and_embed(frame_bgr, camera_id=camera_id)
+        return [(det, self.match_embedding(det.embedding, det.quality)) for det in detections]
+
+    def reembed_stored_images(self, enrollment_dir: str | Path) -> dict[str, int]:
+        """Upgrade people who only have legacy embeddings by re-embedding stored face_images."""
+        root = Path(enrollment_dir)
+        upgraded = 0
+        skipped = 0
+
+        with self.db.connect() as conn:
+            people_rows = conn.execute("SELECT id FROM people WHERE active = 1").fetchall()
+
+        for prow in people_rows:
+            person_id = int(prow["id"])
+            with self.db.connect() as conn:
+                has_512 = conn.execute(
+                    "SELECT 1 FROM face_embeddings WHERE person_id = ? AND dimension = ? LIMIT 1",
+                    (person_id, self.embedding_dim),
+                ).fetchone()
+                if has_512 is not None:
+                    continue
+                images = conn.execute(
+                    "SELECT id, embedding_id, image_path FROM face_images WHERE person_id = ? ORDER BY id",
+                    (person_id,),
+                ).fetchall()
+
+            for img_row in images:
+                img_path = root / str(img_row["image_path"])
+                if not img_path.is_file():
+                    skipped += 1
+                    continue
+                image = cv2.imread(str(img_path))
+                if image is None:
+                    skipped += 1
+                    continue
+                detected = self.embed_image(image)
+                if detected is None:
+                    skipped += 1
+                    continue
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE face_embeddings SET embedding = ?, dimension = ? WHERE id = ?",
+                        (detected.embedding.tobytes(), int(detected.embedding.size), int(img_row["embedding_id"])),
+                    )
+                upgraded += 1
+
+        if upgraded:
+            self.reload_gallery()
+        return {"upgraded": upgraded, "skipped": skipped}

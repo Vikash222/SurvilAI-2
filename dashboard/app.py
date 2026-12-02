@@ -1,926 +1,343 @@
+"""Local SurvilAI Flask dashboard and API wired to InsightFace + background camera workers."""
+
 from __future__ import annotations
 
+import atexit
 import os
+import threading
 import uuid
 from pathlib import Path
 
 import cv2
-
+import numpy as np
 from dotenv import load_dotenv
-from flask import (
-    Flask,
-    Response,
-    jsonify,
-    render_template,
-    request,
-    send_from_directory,
-)
+from flask import Flask, Response, jsonify, render_template, request, send_from_directory
 
 load_dotenv()
 
 from survildb.database import SurvilDB
-from survilai.live_recognition import LiveRecognizer
+from survilai.live_recognition import LiveRecognizer, resolve_ort_providers
+from survilai.runtime.workers import CameraManager
 from .camera_stream import CameraStream
 
 
-def create_app(db_path: str | Path = "data/survilai.db") -> Flask:
+def _should_autostart() -> bool:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    return os.getenv("SURVILAI_AUTOSTART", "1") == "1"
 
+
+def create_app(
+    db_path: str | Path = "data/survilai.db",
+    recognizer: LiveRecognizer | None = None,
+    start_workers: bool | None = None,
+    capture_factory=None,
+) -> Flask:
+    """Create the Flask dashboard app with shared recognizer and camera worker manager."""
+    if start_workers is None:
+        start_workers = _should_autostart()
     app = Flask(
         __name__,
         template_folder="templates",
         static_folder="static",
     )
-
-    # Maximum upload size: 20 MB per request
     app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
     db = SurvilDB(db_path)
+    shared_recognizer = recognizer or LiveRecognizer(db)
+    camera_manager = CameraManager(db, shared_recognizer, capture_factory=capture_factory)
 
-    # =========================================================
-    # FACE ENROLLMENT / RECOGNITION
-    # =========================================================
+    enrollment_dir = Path(os.getenv("SURVILAI_ENROLLMENT_DIR", "my_photos"))
+    enrollment_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_dir = Path(os.getenv("SURVILAI_SNAPSHOT_DIR", "snapshots")).resolve()
 
-    checkpoint = os.getenv(
-        "SURVILAI_CHECKPOINT",
-        "models/survil-face-v1.pt",
-    )
+    app.extensions["db"] = db
+    app.extensions["recognizer"] = shared_recognizer
+    app.extensions["camera_manager"] = camera_manager
 
-    recognizer = LiveRecognizer(
-        db,
-        checkpoint,
-        threshold=float(
-            os.getenv(
-                "SURVILAI_MATCH_THRESHOLD",
-                "0.72",
-            )
-        ),
-        quality_threshold=float(
-            os.getenv(
-                "SURVILAI_QUALITY_THRESHOLD",
-                "0.25",
-            )
-        ),
-    )
-
-    face_detector = cv2.CascadeClassifier(
-        str(
-            Path(cv2.data.haarcascades)
-            / "haarcascade_frontalface_default.xml"
-        )
-    )
-
-    enrollment_dir = Path(
-        os.getenv(
-            "SURVILAI_ENROLLMENT_DIR",
-            "my_photos",
-        )
-    )
-
-    enrollment_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    # =========================================================
-    # DASHBOARD
-    # =========================================================
+    if start_workers:
+        camera_manager.sync_with_db()
+        atexit.register(camera_manager.stop_all)
+        if shared_recognizer.legacy_embedding_count > 0:
+            threading.Thread(
+                target=shared_recognizer.reembed_stored_images,
+                args=(enrollment_dir,),
+                name="survil-reembed",
+                daemon=True,
+            ).start()
 
     @app.get("/")
     def index():
         return render_template("index.html")
 
-    # =========================================================
-    # HEALTH
-    # =========================================================
-
     @app.get("/api/health")
     def health():
+        statuses = camera_manager.status_map()
+        active_workers = sum(1 for item in statuses.values() if item.get("running"))
         return jsonify(
             {
                 "status": "ok",
                 "database": "local",
                 "video": "mjpeg",
+                "backend": f"insightface:{shared_recognizer.engine.model_name}",
+                "providers": shared_recognizer.engine.active_providers or resolve_ort_providers(),
+                "active_workers": active_workers,
+                "legacy_embeddings": shared_recognizer.legacy_embedding_count,
             }
         )
-
-    # =========================================================
-    # EVENTS
-    # =========================================================
 
     @app.get("/api/events")
     def events():
-        return jsonify(
-            [
-                dict(row)
-                for row in db.recent_events(100)
-            ]
-        )
-
-    # =========================================================
-    # SNAPSHOTS
-    # =========================================================
+        return jsonify([dict(row) for row in db.recent_events(100)])
 
     @app.get("/snapshots/<path:filename>")
     def snapshot(filename: str):
-
-        snapshot_dir = Path(
-            "snapshots"
-        ).resolve()
-
-        requested = (
-            snapshot_dir / filename
-        ).resolve()
-
-        # Security: only allow files inside snapshots/
+        requested = (snapshot_dir / filename).resolve()
         if snapshot_dir not in requested.parents:
-            return jsonify(
-                {
-                    "error": "invalid snapshot path"
-                }
-            ), 400
-
+            return jsonify({"error": "invalid snapshot path"}), 400
         if not requested.is_file():
-            return jsonify(
-                {
-                    "error": "snapshot not found"
-                }
-            ), 404
-
-        return send_from_directory(
-            snapshot_dir,
-            requested.relative_to(
-                snapshot_dir
-            ),
-        )
-
-    # =========================================================
-    # CAMERAS
-    # =========================================================
+            return jsonify({"error": "snapshot not found"}), 404
+        return send_from_directory(snapshot_dir, requested.relative_to(snapshot_dir))
 
     @app.get("/api/cameras")
     def cameras():
-
         with db.connect() as conn:
-
             rows = conn.execute(
-                """
-                SELECT
-                    id,
-                    name,
-                    source,
-                    enabled,
-                    created_at
-                FROM cameras
-                ORDER BY id
-                """
+                "SELECT id, name, source, enabled, created_at FROM cameras ORDER BY id"
             ).fetchall()
-
-        return jsonify(
-            [
-                dict(row)
-                for row in rows
-            ]
-        )
+        statuses = camera_manager.status_map()
+        payload = []
+        for row in rows:
+            item = dict(row)
+            item["worker"] = statuses.get(int(row["id"]))
+            payload.append(item)
+        return jsonify(payload)
 
     @app.post("/api/cameras")
     def add_camera():
-
-        payload = (
-            request.get_json(
-                silent=True
-            )
-            or {}
-        )
-
-        name = str(
-            payload.get(
-                "name",
-                "",
-            )
-        ).strip()
-
-        source = str(
-            payload.get(
-                "source",
-                "",
-            )
-        ).strip()
-
+        payload = request.get_json(silent=True) or {}
+        name = str(payload.get("name", "")).strip()
+        source = str(payload.get("source", "")).strip()
         if not name or not source:
+            return jsonify({"error": "name and source are required"}), 400
 
-            return jsonify(
-                {
-                    "error":
-                        "name and source are required"
-                }
-            ), 400
+        camera_id = db.add_camera(name, source)
+        if start_workers:
+            camera_manager.sync_with_db()
+        return jsonify({"id": camera_id}), 201
 
-        return jsonify(
-            {
-                "id": db.add_camera(
-                    name,
-                    source,
-                )
-            }
-        ), 201
-
-    @app.delete(
-        "/api/cameras/<int:camera_id>"
-    )
+    @app.delete("/api/cameras/<int:camera_id>")
     def delete_camera(camera_id: int):
-
+        camera_manager.stop_camera(camera_id)
         with db.connect() as conn:
-
-            cur = conn.execute(
-                """
-                DELETE FROM cameras
-                WHERE id = ?
-                """,
-                (camera_id,),
-            )
-
+            cur = conn.execute("DELETE FROM cameras WHERE id = ?", (camera_id,))
         if cur.rowcount == 0:
-
-            return jsonify(
-                {
-                    "error":
-                        "camera not found"
-                }
-            ), 404
-
-        return jsonify(
-            {
-                "deleted": camera_id
-            }
-        )
-
-    # =========================================================
-    # PEOPLE
-    # =========================================================
+            return jsonify({"error": "camera not found"}), 404
+        return jsonify({"deleted": camera_id})
 
     @app.get("/api/people")
     def people():
+        return jsonify([dict(row) for row in db.get_people()])
 
-        rows = db.get_people()
-
-        return jsonify(
-            [
-                dict(row)
-                for row in rows
-            ]
-        )
-
-    # ---------------------------------------------------------
-    # GET SINGLE PERSON
-    # ---------------------------------------------------------
-
-    @app.get(
-        "/api/people/<int:person_id>"
-    )
+    @app.get("/api/people/<int:person_id>")
     def get_person(person_id: int):
-
-        person = db.get_person(
-            person_id
-        )
-
+        person = db.get_person(person_id)
         if person is None:
-
-            return jsonify(
-                {
-                    "error":
-                        "person not found"
-                }
-            ), 404
-
-        return jsonify(
-            dict(person)
-        )
-
-    # ---------------------------------------------------------
-    # ADD PERSON
-    # ---------------------------------------------------------
+            return jsonify({"error": "person not found"}), 404
+        return jsonify(dict(person))
 
     @app.post("/api/people")
     def add_person():
-
-        payload = (
-            request.get_json(
-                silent=True
-            )
-            or {}
-        )
-
-        name = str(
-            payload.get(
-                "name",
-                "",
-            )
-        ).strip()
-
-        roll_number = str(
-            payload.get(
-                "roll_number",
-                "",
-            )
-        ).strip()
-
+        payload = request.get_json(silent=True) or {}
+        name = str(payload.get("name", "")).strip()
+        roll_number = str(payload.get("roll_number", "")).strip()
         if not name:
-
-            return jsonify(
-                {
-                    "error":
-                        "name is required"
-                }
-            ), 400
+            return jsonify({"error": "name is required"}), 400
 
         try:
-
-            person_id = db.add_person(
-                name,
-                roll_number or None,
-            )
-
+            person_id = db.add_person(name, roll_number or None)
         except Exception as exc:
+            return jsonify({"error": "person could not be created", "detail": str(exc)}), 409
 
-            return jsonify(
-                {
-                    "error":
-                        "person could not be created",
-                    "detail":
-                        str(exc),
-                }
-            ), 409
+        return jsonify({"id": person_id, "name": name, "roll_number": roll_number}), 201
 
-        return jsonify(
-            {
-                "id": person_id,
-                "name": name,
-                "roll_number": roll_number,
-            }
-        ), 201
-
-    # ---------------------------------------------------------
-    # DELETE PERSON
-    # ---------------------------------------------------------
-
-    @app.delete(
-        "/api/people/<int:person_id>"
-    )
+    @app.delete("/api/people/<int:person_id>")
     def delete_person(person_id: int):
-
-        deleted = db.delete_person(
-            person_id
-        )
-
+        deleted = db.delete_person(person_id)
         if not deleted:
+            return jsonify({"error": "person not found"}), 404
+        shared_recognizer.reload_gallery()
+        return jsonify({"deleted": person_id})
 
-            return jsonify(
-                {
-                    "error":
-                        "person not found"
-                }
-            ), 404
-
-        # Reload recognition gallery after deletion
-        recognizer.reload_gallery()
-
-        return jsonify(
-            {
-                "deleted": person_id
-            }
-        )
-
-    # =========================================================
-    # PERSON FACE IMAGES
-    # =========================================================
-
-    # ---------------------------------------------------------
-    # VIEW ENROLLED IMAGES
-    # ---------------------------------------------------------
-
-    @app.get(
-        "/api/people/<int:person_id>/images"
-    )
+    @app.get("/api/people/<int:person_id>/images")
     def person_images(person_id: int):
-
-        person = db.get_person(
-            person_id
-        )
-
+        person = db.get_person(person_id)
         if person is None:
+            return jsonify({"error": "person not found"}), 404
+        return jsonify([dict(row) for row in db.get_face_images(person_id)])
 
-            return jsonify(
-                {
-                    "error":
-                        "person not found"
-                }
-            ), 404
-
-        images = db.get_face_images(
-            person_id
-        )
-
-        return jsonify(
-            [
-                dict(row)
-                for row in images
-            ]
-        )
-
-    # ---------------------------------------------------------
-    # SERVE ENROLLED IMAGE
-    # ---------------------------------------------------------
-
-    @app.get(
-        "/person-images/<path:filename>"
-    )
+    @app.get("/person-images/<path:filename>")
     def person_image(filename: str):
-
-        image_root = (
-            enrollment_dir.resolve()
-        )
-
-        requested = (
-            image_root / filename
-        ).resolve()
-
-        # Security: prevent ../ traversal
+        image_root = enrollment_dir.resolve()
+        requested = (image_root / filename).resolve()
         if image_root not in requested.parents:
-
-            return jsonify(
-                {
-                    "error":
-                        "invalid image path"
-                }
-            ), 400
-
+            return jsonify({"error": "invalid image path"}), 400
         if not requested.is_file():
+            return jsonify({"error": "image not found"}), 404
+        return send_from_directory(image_root, requested.relative_to(image_root))
 
-            return jsonify(
-                {
-                    "error":
-                        "image not found"
-                }
-            ), 404
-
-        return send_from_directory(
-            image_root,
-            requested.relative_to(
-                image_root
-            ),
-        )
-
-    # ---------------------------------------------------------
-    # ADD FACE IMAGES
-    # ---------------------------------------------------------
-
-    @app.post(
-        "/api/people/<int:person_id>/images"
-    )
+    @app.post("/api/people/<int:person_id>/images")
     def add_person_images(person_id: int):
-
-        person = db.get_person(
-            person_id
-        )
-
+        person = db.get_person(person_id)
         if person is None:
+            return jsonify({"error": "person not found"}), 404
 
-            return jsonify(
-                {
-                    "error":
-                        "person not found"
-                }
-            ), 404
-
-        files = request.files.getlist(
-            "images"
-        )
-
+        files = request.files.getlist("images")
         if not files:
-
-            # Also support a single "image"
-            single = request.files.get(
-                "image"
-            )
-
+            single = request.files.get("image")
             if single is not None:
-
                 files = [single]
-
         if not files:
+            return jsonify({"error": "no images uploaded"}), 400
 
-            return jsonify(
-                {
-                    "error":
-                        "no images uploaded"
-                }
-            ), 400
-
-        person_dir = (
-            enrollment_dir
-            / str(person_id)
-        )
-
-        person_dir.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        person_dir = enrollment_dir / str(person_id)
+        person_dir.mkdir(parents=True, exist_ok=True)
 
         added = []
         skipped = []
 
         for uploaded in files:
-
             if not uploaded or not uploaded.filename:
-
                 continue
-
-            original_name = (
-                uploaded.filename
-            )
-
-            # -------------------------------------------------
-            # Read uploaded image
-            # -------------------------------------------------
+            original_name = uploaded.filename
 
             try:
-
                 raw = uploaded.read()
-
                 if not raw:
-
-                    skipped.append(
-                        {
-                            "filename":
-                                original_name,
-                            "reason":
-                                "empty file",
-                        }
-                    )
-
+                    skipped.append({"filename": original_name, "reason": "empty file"})
                     continue
-
-                image = cv2.imdecode(
-                    __import__(
-                        "numpy"
-                    ).frombuffer(
-                        raw,
-                        dtype=__import__(
-                            "numpy"
-                        ).uint8,
-                    ),
-                    cv2.IMREAD_COLOR,
-                )
-
+                image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
             except Exception as exc:
-
-                skipped.append(
-                    {
-                        "filename":
-                            original_name,
-                        "reason":
-                            f"image read failed: {exc}",
-                    }
-                )
-
+                skipped.append({"filename": original_name, "reason": f"image read failed: {exc}"})
                 continue
 
             if image is None:
-
-                skipped.append(
-                    {
-                        "filename":
-                            original_name,
-                        "reason":
-                            "invalid image",
-                    }
-                )
-
+                skipped.append({"filename": original_name, "reason": "invalid image"})
                 continue
-
-            # -------------------------------------------------
-            # Face detection
-            # -------------------------------------------------
-
-            gray = cv2.cvtColor(
-                image,
-                cv2.COLOR_BGR2GRAY,
-            )
-
-            faces = face_detector.detectMultiScale(
-                gray,
-                scaleFactor=1.1,
-                minNeighbors=8,
-                minSize=(80, 80),
-            )
-
-            if len(faces) == 0:
-
-                skipped.append(
-                    {
-                        "filename":
-                            original_name,
-                        "reason":
-                            "no face detected",
-                    }
-                )
-
-                continue
-
-            # Largest face = primary face
-            x, y, w, h = max(
-                faces,
-                key=lambda box:
-                    box[2] * box[3],
-            )
-
-            face = image[
-                y:y + h,
-                x:x + w,
-            ]
-
-            # -------------------------------------------------
-            # Generate embedding
-            # -------------------------------------------------
 
             try:
-
-                embedding, quality = (
-                    recognizer.embed(face)
-                )
-
+                detected = shared_recognizer.embed_image(image)
             except Exception as exc:
-
-                skipped.append(
-                    {
-                        "filename":
-                            original_name,
-                        "reason":
-                            f"embedding failed: {exc}",
-                    }
-                )
-
+                skipped.append({"filename": original_name, "reason": f"embedding failed: {exc}"})
                 continue
 
-            if (
-                quality
-                < recognizer.quality_threshold
-            ):
-
-                skipped.append(
-                    {
-                        "filename":
-                            original_name,
-                        "reason":
-                            (
-                                "low image quality "
-                                f"({quality:.3f})"
-                            ),
-                    }
-                )
-
+            if detected is None:
+                skipped.append({"filename": original_name, "reason": "no valid face with landmarks detected"})
                 continue
 
-            # -------------------------------------------------
-            # Save original image
-            # -------------------------------------------------
+            if detected.quality < shared_recognizer.quality_threshold:
+                skipped.append(
+                    {
+                        "filename": original_name,
+                        "reason": f"low image quality ({detected.quality:.3f})",
+                    }
+                )
+                continue
 
-            extension = (
-                Path(
-                    original_name
-                ).suffix.lower()
-            )
-
-            if extension not in {
-                ".jpg",
-                ".jpeg",
-                ".png",
-                ".webp",
-            }:
-
+            extension = Path(original_name).suffix.lower()
+            if extension not in {".jpg", ".jpeg", ".png", ".webp"}:
                 extension = ".jpg"
 
-            filename = (
-                f"{uuid.uuid4().hex}"
-                f"{extension}"
-            )
+            filename = f"{uuid.uuid4().hex}{extension}"
+            image_path = person_dir / filename
 
-            image_path = (
-                person_dir / filename
-            )
-
-            # Save normalized JPEG/PNG data
-            save_ok = cv2.imwrite(
-                str(image_path),
-                image,
-                [
-                    int(
-                        cv2.IMWRITE_JPEG_QUALITY
-                    ),
-                    92,
-                ],
-            )
-
-            if not save_ok:
-
-                skipped.append(
-                    {
-                        "filename":
-                            original_name,
-                        "reason":
-                            "failed to save image",
-                    }
-                )
-
+            if not cv2.imwrite(str(image_path), image, [int(cv2.IMWRITE_JPEG_QUALITY), 92]):
+                skipped.append({"filename": original_name, "reason": "failed to save image"})
                 continue
 
-            # -------------------------------------------------
-            # Save embedding
-            # -------------------------------------------------
-
             try:
-
-                embedding_id = (
-                    db.add_embedding(
-                        person_id,
-                        embedding.tobytes(),
-                        int(
-                            embedding.size
-                        ),
-                    )
+                embedding_id = db.add_embedding(
+                    person_id,
+                    detected.embedding.tobytes(),
+                    int(detected.embedding.size),
                 )
-
-                # Store path relative to enrollment directory
-                relative_image_path = str(
-                    image_path.relative_to(
-                        enrollment_dir
-                    )
-                )
-
-                image_id = (
-                    db.add_face_image(
-                        person_id,
-                        embedding_id,
-                        relative_image_path,
-                    )
-                )
-
+                relative_image_path = str(image_path.relative_to(enrollment_dir))
+                image_id = db.add_face_image(person_id, embedding_id, relative_image_path)
             except Exception as exc:
-
-                # Remove image if DB operation failed
                 try:
-                    image_path.unlink(
-                        missing_ok=True
-                    )
+                    image_path.unlink(missing_ok=True)
                 except Exception:
                     pass
-
-                skipped.append(
-                    {
-                        "filename":
-                            original_name,
-                        "reason":
-                            f"database error: {exc}",
-                    }
-                )
-
+                skipped.append({"filename": original_name, "reason": f"database error: {exc}"})
                 continue
 
             added.append(
                 {
                     "id": image_id,
-                    "embedding_id":
-                        embedding_id,
-                    "filename":
-                        original_name,
-                    "image_path":
-                        relative_image_path,
-                    "quality":
-                        round(
-                            float(quality),
-                            3,
-                        ),
+                    "embedding_id": embedding_id,
+                    "filename": original_name,
+                    "image_path": relative_image_path,
+                    "quality": round(float(detected.quality), 3),
                 }
             )
-
-        # -----------------------------------------------------
-        # Reload recognition gallery
-        # -----------------------------------------------------
 
         if added:
+            shared_recognizer.reload_gallery()
 
-            recognizer.reload_gallery()
+        return (
+            jsonify(
+                {
+                    "person_id": person_id,
+                    "added": added,
+                    "added_count": len(added),
+                    "skipped": skipped,
+                    "skipped_count": len(skipped),
+                }
+            ),
+            201 if added else 400,
+        )
 
-        return jsonify(
-            {
-                "person_id": person_id,
-                "added": added,
-                "added_count":
-                    len(added),
-                "skipped": skipped,
-                "skipped_count":
-                    len(skipped),
-            }
-        ), 201 if added else 400
-
-    # ---------------------------------------------------------
-    # DELETE ONE ENROLLED IMAGE
-    # ---------------------------------------------------------
-
-    @app.delete(
-        "/api/people/images/<int:image_id>"
-    )
+    @app.delete("/api/people/images/<int:image_id>")
     def delete_person_image(image_id: int):
-
-        image = db.get_face_image(
-            image_id
-        )
-
+        image = db.get_face_image(image_id)
         if image is None:
+            return jsonify({"error": "image not found"}), 404
 
-            return jsonify(
-                {
-                    "error":
-                        "image not found"
-                }
-            ), 404
-
-        image_path = (
-            enrollment_dir
-            / image["image_path"]
-        ).resolve()
-
-        image_root = (
-            enrollment_dir.resolve()
-        )
-
-        # Security check
+        image_path = (enrollment_dir / image["image_path"]).resolve()
+        image_root = enrollment_dir.resolve()
         if image_root not in image_path.parents:
+            return jsonify({"error": "invalid image path"}), 400
 
-            return jsonify(
-                {
-                    "error":
-                        "invalid image path"
-                }
-            ), 400
+        if not db.delete_face_image(image_id):
+            return jsonify({"error": "image could not be deleted"}), 404
 
-        deleted = db.delete_face_image(
-            image_id
-        )
-
-        if not deleted:
-
-            return jsonify(
-                {
-                    "error":
-                        "image could not be deleted"
-                }
-            ), 404
-
-        # Delete physical image
         try:
-
-            image_path.unlink(
-                missing_ok=True
-            )
-
+            image_path.unlink(missing_ok=True)
         except Exception:
-
             pass
 
-        # Reload gallery
-        recognizer.reload_gallery()
+        shared_recognizer.reload_gallery()
+        return jsonify({"deleted": image_id})
 
-        return jsonify(
-            {
-                "deleted": image_id
-            }
-        )
+    @app.post("/api/people/reembed")
+    def reembed_people():
+        result = shared_recognizer.reembed_stored_images(enrollment_dir)
+        return jsonify(result)
 
-    # =========================================================
-    # VIDEO
-    # =========================================================
-
-    @app.get(
-        "/video_feed/<int:camera_id>"
-    )
+    @app.get("/video_feed/<int:camera_id>")
     def video_feed(camera_id: int):
-
+        worker = camera_manager.ensure_camera(camera_id)
+        if worker is None:
+            return jsonify({"error": "camera not found or disabled"}), 404
         return Response(
-            CameraStream(
-                db,
-                camera_id,
-            ).frames(),
-            mimetype=(
-                "multipart/x-mixed-replace; "
-                "boundary=frame"
-            ),
+            CameraStream(db, camera_id, manager=camera_manager).frames(),
+            mimetype="multipart/x-mixed-replace; boundary=frame",
         )
 
     return app
 
 
-app = create_app()
+app = create_app(start_workers=_should_autostart())
 
 
 if __name__ == "__main__":

@@ -203,9 +203,13 @@ class InsightFaceDetector:
     def __init__(self, det_size: tuple[int, int] = (640, 640)) -> None:
         try:
             import insightface
+            from survilai.live_recognition import resolve_ort_providers
+
+            providers = resolve_ort_providers()
             self.app = insightface.app.FaceAnalysis(
+                name="buffalo_l",
                 allowed_modules=["detection"],
-                providers=["CPUExecutionProvider"],
+                providers=providers,
             )
             self.app.prepare(ctx_id=0, det_size=det_size)
             self._available = True

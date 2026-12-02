@@ -1,466 +1,608 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-
-    <title>SurvilAI — Security Control Center</title>
-
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
+    <title>SurvilAI — Local Security Console</title>
     <link rel="stylesheet" href="/static/app.css">
 </head>
-
 <body>
+    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
 
-<header class="topbar">
+    <!-- Reusable SVG Icon Symbols -->
+    <svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true">
+        <symbol id="ico-camera" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+            <circle cx="12" cy="13" r="3" />
+        </symbol>
+        <symbol id="ico-users" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+        </symbol>
+        <symbol id="ico-activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+        </symbol>
+        <symbol id="ico-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <path d="m9 12 2 2 4-4" />
+        </symbol>
+        <symbol id="ico-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+            <rect x="9" y="9" width="6" height="6" />
+            <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+        </symbol>
+        <symbol id="ico-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+        </symbol>
+        <symbol id="ico-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 3 21 3 21 9" />
+            <polyline points="9 21 3 21 3 15" />
+            <line x1="21" y1="3" x2="14" y2="10" />
+            <line x1="3" y1="21" x2="10" y2="14" />
+        </symbol>
+        <symbol id="ico-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+        </symbol>
+    </svg>
 
-    <div class="brand">
-        <div class="brand-icon">S</div>
-
-        <div>
-            <strong>SurvilAI</strong>
-            <span>Security Control Center</span>
-        </div>
-    </div>
-
-    <div class="system-status">
-        <span class="status-dot"></span>
-        <span id="health">Checking system...</span>
-    </div>
-
-</header>
-
-
-<main>
-
-    <!-- HERO -->
-
-    <section class="hero">
-
-        <div>
-            <p class="eyebrow">EDGE AI SECURITY PLATFORM</p>
-
-            <h1>Security Overview</h1>
-
-            <p class="hero-text">
-                Monitor cameras, identities and security events
-                from one local control center.
-            </p>
-        </div>
-
-        <div class="live-indicator">
-            <span></span>
-            LIVE MONITORING
-        </div>
-
-    </section>
-
-
-    <!-- STAT CARDS -->
-
-    <section class="cards">
-
-        <article class="stat-card">
-
-            <div class="stat-icon camera-icon">◉</div>
-
-            <div>
-                <small>CAMERAS</small>
-                <strong id="camera-count">0</strong>
-                <span>Connected devices</span>
+    <header class="topbar">
+        <div class="brand">
+            <div class="brand-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <rect x="3" y="3" width="18" height="18" rx="3" />
+                    <circle cx="12" cy="12" r="4.5" />
+                    <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+                </svg>
             </div>
-
-        </article>
-
-
-        <article class="stat-card">
-
-            <div class="stat-icon people-icon">♙</div>
-
-            <div>
-                <small>IDENTITIES</small>
-                <strong id="people-count">0</strong>
-                <span>Registered people</span>
+            <div class="brand-text">
+                <strong>SurvilAI</strong>
+                <span>Local Edge Surveillance</span>
             </div>
-
-        </article>
-
-
-        <article class="stat-card">
-
-            <div class="stat-icon event-icon">⚡</div>
-
-            <div>
-                <small>RECENT EVENTS</small>
-                <strong id="event-count">0</strong>
-                <span>Detection records</span>
-            </div>
-
-        </article>
-
-    </section>
-
-
-    <!-- CAMERAS + PEOPLE -->
-
-    <div class="grid">
-
-       <section class="panel cameras-panel">
-
-    <div class="panel-head">
-        <div>
-            <h2>Live Cameras</h2>
-            <p>Real-time camera monitoring</p>
         </div>
 
-        <button class="primary-btn"
-                onclick="openModal('camera-modal')">
-            + Add Camera
-        </button>
-    </div>
-
-    <div class="camera-monitor">
-
-        <!-- CAMERA LIST -->
-        <div class="camera-list">
-
-            <div class="camera-list-header">
-                <span>CAMERAS</span>
-                <span id="camera-online-count">0 online</span>
+        <div class="topbar-meta">
+            <div class="runtime-chip" id="runtime-chip" title="Local inference runtime">
+                <svg class="ico" width="14" height="14" aria-hidden="true"><use href="#ico-cpu" /></svg>
+                <span id="runtime-backend">InsightFace · buffalo_l</span>
             </div>
 
-            <div id="cameras">
-                <div class="empty">
-                    Loading cameras...
-                </div>
+            <div class="system-status" id="health-pill" data-state="checking">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="health">Checking system...</span>
             </div>
 
-        </div>
-
-
-        <!-- SELECTED CAMERA -->
-        <div class="camera-preview">
-
-            <div class="preview-header">
-
-                <div>
-                    <div class="preview-title" id="selected-camera-name">
-                        Select a camera
-                    </div>
-
-                    <div class="preview-status">
-                        <span id="selected-status-dot"
-                              class="status-dot offline"></span>
-
-                        <span id="selected-camera-status">
-                            No camera selected
-                        </span>
-                    </div>
-                </div>
-
-                <button class="secondary-btn"
-                        id="fullscreen-btn"
-                        onclick="fullscreenCamera()"
-                        disabled>
-                    ⛶ Fullscreen
-                </button>
-
-            </div>
-
-
-            <div class="preview-screen">
-
-                <div id="preview-placeholder"
-                     class="preview-placeholder">
-
-                    <div class="preview-icon">◉</div>
-
-                    <strong>Select a camera</strong>
-
-                    <span>
-                        Choose a camera from the list to start live monitoring.
-                    </span>
-
-                </div>
-
-                <img id="selected-camera-stream"
-                     class="selected-camera-stream"
-                     alt="Selected camera live stream"
-                     style="display:none;">
-
-                <div id="preview-live-badge"
-                     class="preview-live-badge"
-                     style="display:none;">
-                    <span></span>
-                    LIVE
-                </div>
-
-            </div>
-
-
-            <div class="preview-footer">
-
-                <div>
-                    <small>CAMERA</small>
-                    <strong id="preview-camera-id">—</strong>
-                </div>
-
-                <div>
-                    <small>SOURCE</small>
-                    <strong id="preview-camera-source">—</strong>
-                </div>
-
-                <button class="danger"
-                        id="selected-remove-btn"
-                        onclick="removeSelectedCamera()"
-                        disabled>
-                    Remove
-                </button>
-
-            </div>
-
-        </div>
-
-    </div>
-
-</section>
-
-
-        <section class="panel people-panel">
-
-            <div class="panel-head">
-
-                <div>
-                    <h2>People</h2>
-                    <p>Registered identities</p>
-                </div>
-
-                <button class="primary-btn"
-                        onclick="openModal('person-modal')">
-                    + Add Person
-                </button>
-
-            </div>
-
-            <div class="people-table-wrap">
-
-    <table class="people-table">
-
-        <thead>
-            <tr>
-                <th>NAME</th>
-                <th>ROLL NUMBER</th>
-                <th>IMAGES</th>
-                <th>STATUS</th>
-                <th>ACTIONS</th>
-            </tr>
-        </thead>
-
-        <tbody id="people">
-            <tr>
-                <td colspan="5" class="loading">
-                    Loading people...
-                </td>
-            </tr>
-        </tbody>
-
-    </table>
-
-</div>
-
-        </section>
-
-    </div>
-
-
-    <!-- EVENTS -->
-
-    <section class="panel events-panel">
-
-        <div class="panel-head">
-
-            <div>
-                <h2>Recent Events</h2>
-                <p>Latest AI detection activity</p>
-            </div>
-
-            <button class="secondary-btn"
-                    onclick="load()">
-                ↻ Refresh
+            <button type="button" id="reembed-btn" class="btn btn-amber btn-compact" hidden>
+                Upgrade Legacy Gallery
             </button>
 
+            <button type="button" id="sync-toggle-btn" class="btn btn-secondary btn-compact">
+                Pause Auto-Sync
+            </button>
         </div>
+    </header>
 
-
-        <div class="table-wrap">
-
-            <table>
-
-                <thead>
-
-                <tr>
-                    <th>TIME</th>
-                    <th>EVENT</th>
-                    <th>CAMERA</th>
-                    <th>PERSON</th>
-                    <th>CONFIDENCE</th>
-                    <th>SNAPSHOT</th>
-                </tr>
-
-                </thead>
-
-                <tbody id="events">
-
-                <tr>
-                    <td colspan="6" class="loading">
-                        Loading events...
-                    </td>
-                </tr>
-
-                </tbody>
-
-            </table>
-
-        </div>
-
-    </section>
-
-</main>
-
-
-<!-- ADD CAMERA MODAL -->
-
-<div id="camera-modal" class="modal">
-
-    <form class="dialog" onsubmit="addCamera(event)">
-
-        <button type="button"
-                class="close"
-                onclick="closeModal('camera-modal')">
-            ×
-        </button>
-
-        <div class="modal-title">
-            <span>📹</span>
-
+    <main id="main-content" tabindex="-1">
+        <div class="page-head">
             <div>
-                <h2>Add Camera</h2>
-                <p>Connect a local or IP camera</p>
+                <h1 id="console-title">Security Operations</h1>
+                <p class="console-subtitle">Offline face recognition, background camera workers, and per-track quorum monitoring.</p>
+            </div>
+            <div class="page-head-actions">
+                <span class="mono last-sync" id="last-sync-label">Syncing...</span>
             </div>
         </div>
 
-        <label>
-            Camera Name
+        <!-- VISUAL TELEMETRY & ANALYTICS STRIP -->
+        <section class="visual-deck" aria-label="Live telemetry visualizations">
+            <!-- Card 1: Workers & FPS -->
+            <article class="viz-card">
+                <div class="viz-head">
+                    <div class="viz-title">
+                        <svg class="ico" width="15" height="15" aria-hidden="true"><use href="#ico-camera" /></svg>
+                        <h2>Camera Workers</h2>
+                    </div>
+                    <span class="badge" id="viz-workers-badge">0 / 0 live</span>
+                </div>
+                <div class="viz-kpi-row">
+                    <strong class="mono" id="camera-count">0</strong>
+                    <span id="camera-online-summary">0 online · 0.0 fps · 0 tracks</span>
+                </div>
+                <figure class="viz-figure">
+                    <svg id="viz-camera-bars" class="viz-svg" viewBox="0 0 240 62" role="img" aria-labelledby="viz-cam-cap">
+                        <desc>Bar chart of per-camera worker frame rates</desc>
+                    </svg>
+                    <figcaption id="viz-cam-cap" class="viz-caption">Per-camera capture FPS &amp; active tracks</figcaption>
+                </figure>
+            </article>
 
-            <input id="camera-name"
-                   required
-                   placeholder="Gate Camera 01">
-        </label>
+            <!-- Card 2: Gallery Readiness -->
+            <article class="viz-card">
+                <div class="viz-head">
+                    <div class="viz-title">
+                        <svg class="ico" width="15" height="15" aria-hidden="true"><use href="#ico-users" /></svg>
+                        <h2>Gallery Coverage</h2>
+                    </div>
+                    <span class="badge" id="people-images-summary">0 images</span>
+                </div>
+                <div class="viz-kpi-row">
+                    <strong class="mono" id="people-count">0</strong>
+                    <span id="viz-gallery-summary">0 ready · 0 low · 0 empty</span>
+                </div>
+                <figure class="viz-figure">
+                    <svg id="viz-gallery-bar" class="viz-svg" viewBox="0 0 240 62" role="img" aria-labelledby="viz-gal-cap">
+                        <desc>Segmented distribution of enrolled face image depth per identity</desc>
+                    </svg>
+                    <figcaption id="viz-gal-cap" class="viz-caption">
+                        <span class="legend-dot legend-ok" aria-hidden="true"></span> Ready (&ge;3)
+                        <span class="legend-dot legend-warn" aria-hidden="true"></span> Low (1–2)
+                        <span class="legend-dot legend-danger" aria-hidden="true"></span> Empty (0)
+                    </figcaption>
+                </figure>
+            </article>
 
-        <label>
-            Camera Source
+            <!-- Card 3: Event Timeline -->
+            <article class="viz-card">
+                <div class="viz-head">
+                    <div class="viz-title">
+                        <svg class="ico" width="15" height="15" aria-hidden="true"><use href="#ico-activity" /></svg>
+                        <h2>Event Timeline</h2>
+                    </div>
+                    <span class="badge" id="viz-timeline-span">Recent 100</span>
+                </div>
+                <div class="viz-kpi-row">
+                    <strong class="mono" id="event-count">0</strong>
+                    <span id="viz-events-summary">0 known · 0 unknown</span>
+                </div>
+                <figure class="viz-figure">
+                    <svg id="viz-activity-timeline" class="viz-svg" viewBox="0 0 240 62" role="img" aria-labelledby="viz-tl-cap">
+                        <desc>Stacked bar timeline of known and unknown detection events</desc>
+                    </svg>
+                    <figcaption id="viz-tl-cap" class="viz-caption">
+                        <span class="legend-dot legend-ok" aria-hidden="true"></span> Known
+                        <span class="legend-dot legend-danger" aria-hidden="true"></span> Unknown
+                        <span class="legend-dot legend-warn" aria-hidden="true"></span> Detected
+                    </figcaption>
+                </figure>
+            </article>
 
-            <input id="camera-source"
-                   required
-                   placeholder="0 or rtsp://...">
-        </label>
+            <!-- Card 4: Recognition Split & Confidence -->
+            <article class="viz-card">
+                <div class="viz-head">
+                    <div class="viz-title">
+                        <svg class="ico" width="15" height="15" aria-hidden="true"><use href="#ico-shield" /></svg>
+                        <h2>Match Confidence</h2>
+                    </div>
+                    <span class="badge mono" id="viz-avg-conf-badge">—</span>
+                </div>
+                <div class="viz-split-body">
+                    <figure class="viz-ring-wrap">
+                        <svg id="viz-recognition-ring" class="viz-ring-svg" viewBox="0 0 84 84" role="img" aria-labelledby="viz-ring-cap">
+                            <desc>Donut chart showing ratio of known versus unknown recognition events</desc>
+                        </svg>
+                        <figcaption id="viz-ring-cap" class="visually-hidden">Known vs unknown event ratio</figcaption>
+                    </figure>
+                    <figure class="viz-hist-wrap">
+                        <svg id="viz-confidence-bars" class="viz-svg" viewBox="0 0 148 62" role="img" aria-labelledby="viz-hist-cap">
+                            <desc>Histogram of recognition confidence buckets</desc>
+                        </svg>
+                        <figcaption id="viz-hist-cap" class="viz-caption">Score distribution (0–100%)</figcaption>
+                    </figure>
+                </div>
+            </article>
+        </section>
 
-        <button class="primary-btn full-btn">
-            Add Camera
-        </button>
-
-    </form>
-
-</div>
-
-
-<!-- ADD PERSON MODAL -->
-
-<div id="person-modal" class="modal">
-
-    <form class="dialog" onsubmit="addPerson(event)">
-
-        <button type="button"
-                class="close"
-                onclick="closeModal('person-modal')">
-            ×
-        </button>
-
-        <div class="modal-title">
-
-            <span>👤</span>
-
-            <div>
-                <h2>Add Person</h2>
-                <p>Add a registered identity</p>
+        <!-- PRIMARY MONITOR PANEL -->
+        <section class="panel monitor-panel" aria-labelledby="cameras-heading">
+            <div class="panel-head">
+                <div class="panel-title-block">
+                    <h2 id="cameras-heading">Live Cameras</h2>
+                    <p class="panel-desc">Background worker streams with per-track voting overlays.</p>
+                </div>
+                <div class="panel-actions">
+                    <span class="count-pill" id="camera-online-count">0 online</span>
+                    <button type="button" id="open-camera-modal-btn" class="btn btn-primary">
+                        <svg class="ico" width="14" height="14" aria-hidden="true"><use href="#ico-plus" /></svg>
+                        Add Camera
+                    </button>
+                </div>
             </div>
 
+            <div class="camera-monitor">
+                <div class="camera-list">
+                    <div class="camera-list-header">
+                        <span>CAMERA ROSTER</span>
+                        <span id="camera-total-label">0 configured</span>
+                    </div>
+                    <ul id="cameras" class="camera-rows" role="list" aria-label="Configured cameras">
+                        <li class="empty">Loading cameras...</li>
+                    </ul>
+                </div>
+
+                <div class="camera-preview">
+                    <div class="preview-header">
+                        <div class="preview-title-group">
+                            <h3 class="preview-title" id="selected-camera-name">Select a camera</h3>
+                            <div class="preview-status">
+                                <span id="selected-status-dot" class="status-dot offline" aria-hidden="true"></span>
+                                <span id="selected-camera-status">No camera selected</span>
+                            </div>
+                        </div>
+
+                        <div class="preview-controls">
+                            <button type="button" class="btn btn-secondary btn-compact" id="fullscreen-btn" disabled>
+                                <svg class="ico" width="14" height="14" aria-hidden="true"><use href="#ico-expand" /></svg>
+                                Fullscreen
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="preview-screen">
+                        <div id="preview-placeholder" class="preview-placeholder">
+                            <div class="preview-reticle" aria-hidden="true">
+                                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6">
+                                    <path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3" />
+                                    <circle cx="12" cy="12" r="3" />
+                                </svg>
+                            </div>
+                            <strong>No active viewport</strong>
+                            <span>Select or add a camera to view annotated live detections.</span>
+                        </div>
+
+                        <img
+                            id="selected-camera-stream"
+                            class="selected-camera-stream"
+                            alt="Selected camera live stream"
+                            hidden
+                        >
+
+                        <div id="preview-live-badge" class="preview-live-badge" hidden>
+                            <span class="live-dot" aria-hidden="true"></span>
+                            LIVE FEED
+                        </div>
+
+                        <div id="preview-hud-metrics" class="preview-hud-metrics mono" hidden>
+                            0.0 fps · 0 tracks
+                        </div>
+                    </div>
+
+                    <div class="preview-footer">
+                        <div class="preview-meta-item">
+                            <small>CAMERA ID</small>
+                            <strong id="preview-camera-id" class="mono">—</strong>
+                        </div>
+                        <div class="preview-meta-item">
+                            <small>SOURCE</small>
+                            <strong id="preview-camera-source" class="mono">—</strong>
+                        </div>
+                        <button type="button" class="btn btn-danger btn-compact" id="selected-remove-btn" disabled>
+                            Remove
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- TWO-COLUMN OPERATIONS LOWER GRID -->
+        <div class="operations-grid">
+            <section class="panel people-panel" aria-labelledby="people-heading">
+                <div class="panel-head">
+                    <div class="panel-title-block">
+                        <h2 id="people-heading">Enrolled Identities</h2>
+                        <p class="panel-desc">Aligned 512-D ArcFace embeddings in SQLite.</p>
+                    </div>
+                    <div class="panel-actions">
+                        <search>
+                            <form class="filter-form" id="people-filter-form">
+                                <label for="people-search" class="visually-hidden">Filter identities</label>
+                                <input
+                                    type="search"
+                                    id="people-search"
+                                    class="filter-input"
+                                    placeholder="Filter name or roll..."
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck="false"
+                                >
+                            </form>
+                        </search>
+                        <button type="button" id="open-person-modal-btn" class="btn btn-primary btn-compact">
+                            <svg class="ico" width="14" height="14" aria-hidden="true"><use href="#ico-plus" /></svg>
+                            Add Person
+                        </button>
+                    </div>
+                </div>
+
+                <div tabindex="0" role="region" aria-labelledby="people-table-caption" class="table-wrapper people-table-wrapper">
+                    <table class="data-table people-table">
+                        <caption id="people-table-caption" class="visually-hidden">Registered identities and enrolled face image counts</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">Name</th>
+                                <th scope="col">Roll / Ref</th>
+                                <th scope="col">Images</th>
+                                <th scope="col">Status</th>
+                                <th scope="col">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="people">
+                            <tr>
+                                <td colspan="5" class="empty">Loading people...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="panel events-panel" aria-labelledby="events-heading">
+                <div class="panel-head">
+                    <div class="panel-title-block">
+                        <h2 id="events-heading">Recent Events</h2>
+                        <p class="panel-desc">Track-confirmed known &amp; unknown detections.</p>
+                    </div>
+                    <div class="panel-actions">
+                        <search>
+                            <form class="filter-form" id="events-filter-form">
+                                <label for="event-type-filter" class="visually-hidden">Filter by event type</label>
+                                <select id="event-type-filter" class="filter-select">
+                                    <option value="all">All events</option>
+                                    <option value="known_person">Known person</option>
+                                    <option value="unknown_person">Unknown person</option>
+                                    <option value="face_detected">Face detected</option>
+                                </select>
+                            </form>
+                        </search>
+                        <button type="button" id="refresh-events-btn" class="btn btn-secondary btn-compact">
+                            <svg class="ico" width="14" height="14" aria-hidden="true"><use href="#ico-refresh" /></svg>
+                            Refresh
+                        </button>
+                    </div>
+                </div>
+
+                <div tabindex="0" role="region" aria-labelledby="events-table-caption" class="table-wrapper events-table-wrapper">
+                    <table class="data-table events-table">
+                        <caption id="events-table-caption" class="visually-hidden">Recent face recognition and detection events</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">Time</th>
+                                <th scope="col">Event</th>
+                                <th scope="col">Camera</th>
+                                <th scope="col">Identity</th>
+                                <th scope="col">Quorum</th>
+                                <th scope="col">Score</th>
+                                <th scope="col">Snapshot</th>
+                            </tr>
+                        </thead>
+                        <tbody id="events">
+                            <tr>
+                                <td colspan="7" class="empty">Loading events...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
         </div>
+    </main>
 
-        <label>
-            Person Name
+    <footer class="console-footer">
+        <span>SurvilAI Local Edge Runtime · All inference and biometric storage stays on this host.</span>
+    </footer>
 
-            <input id="person-name"
-                   required
-                   placeholder="Person name">
-        </label>
+    <div id="status-toast" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
 
-        <label>
-            Roll Number
-
-            <input id="person-roll"
-                   required
-                   placeholder="23CSE001">
-        </label>
-
-        <button class="primary-btn full-btn">
-            Add Person
-        </button>
-
-    </form>
-
-</div>
-
-
-<!-- SNAPSHOT PREVIEW MODAL -->
-
-<div id="snapshot-modal"
-     class="modal snapshot-modal">
-
-    <div class="snapshot-dialog">
-
-        <button type="button"
-                class="close"
-                onclick="closeModal('snapshot-modal')">
-            ×
-        </button>
-
-        <div class="snapshot-header">
-
-            <div>
-                <span class="eyebrow">EVENT SNAPSHOT</span>
-                <h2>Detection Preview</h2>
+    <!-- ADD CAMERA DIALOG -->
+    <dialog id="camera-modal" class="modal-dialog" closedby="any" aria-labelledby="camera-modal-title">
+        <div class="dialog-surface">
+            <div class="dialog-header">
+                <div>
+                    <p class="eyebrow">DEVICE REGISTRATION</p>
+                    <h1 id="camera-modal-title">Add Camera</h1>
+                </div>
+                <button type="button" class="dialog-close" data-close-dialog="camera-modal" aria-label="Close Add Camera dialog">×</button>
             </div>
 
+            <form id="camera-form" novalidate>
+                <div class="form-field">
+                    <label for="camera-name">Camera Name <span aria-hidden="true">*</span></label>
+                    <input
+                        id="camera-name"
+                        name="name"
+                        type="text"
+                        required
+                        autofocus
+                        placeholder="Gate Camera 01"
+                        enterkeyhint="next"
+                    >
+                </div>
+
+                <div class="form-field">
+                    <label for="camera-source">Camera Source <span aria-hidden="true">*</span></label>
+                    <span id="camera-source-hint" class="field-hint">Use 0 for built-in webcam, a local video path, or an RTSP URL.</span>
+                    <input
+                        id="camera-source"
+                        name="source"
+                        type="text"
+                        required
+                        aria-describedby="camera-source-hint"
+                        placeholder="0 or rtsp://..."
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        enterkeyhint="done"
+                    >
+                </div>
+
+                <p id="camera-form-error" class="form-error" role="alert" hidden></p>
+
+                <div class="dialog-actions">
+                    <button type="button" class="btn btn-secondary" data-close-dialog="camera-modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Add Camera</button>
+                </div>
+            </form>
         </div>
+    </dialog>
 
-        <div class="snapshot-image-container">
+    <!-- ADD PERSON DIALOG -->
+    <dialog id="person-modal" class="modal-dialog" closedby="any" aria-labelledby="person-modal-title">
+        <div class="dialog-surface">
+            <div class="dialog-header">
+                <div>
+                    <p class="eyebrow">GALLERY REGISTRATION</p>
+                    <h1 id="person-modal-title">Add Person</h1>
+                </div>
+                <button type="button" class="dialog-close" data-close-dialog="person-modal" aria-label="Close Add Person dialog">×</button>
+            </div>
 
-            <img id="snapshot-image"
-                 src=""
-                 alt="Event snapshot">
+            <form id="person-form" novalidate>
+                <div class="form-field">
+                    <label for="person-name">Person Name <span aria-hidden="true">*</span></label>
+                    <input
+                        id="person-name"
+                        name="name"
+                        type="text"
+                        required
+                        autofocus
+                        autocomplete="name"
+                        placeholder="Full name"
+                        enterkeyhint="next"
+                    >
+                </div>
 
+                <div class="form-field">
+                    <label for="person-roll">Roll Number / External Ref <span aria-hidden="true">*</span></label>
+                    <input
+                        id="person-roll"
+                        name="roll_number"
+                        type="text"
+                        required
+                        placeholder="23CSE001"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        enterkeyhint="done"
+                    >
+                </div>
+
+                <p id="person-form-error" class="form-error" role="alert" hidden></p>
+
+                <div class="dialog-actions">
+                    <button type="button" class="btn btn-secondary" data-close-dialog="person-modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Add Person</button>
+                </div>
+            </form>
         </div>
+    </dialog>
 
-        <div id="snapshot-info"
-             class="snapshot-info">
+    <!-- PERSON DETAIL & ENROLLED IMAGES DIALOG -->
+    <dialog id="person-detail-modal" class="modal-dialog modal-dialog-wide" closedby="any" aria-labelledby="person-detail-title">
+        <div class="dialog-surface">
+            <div class="dialog-header">
+                <div>
+                    <p class="eyebrow">IDENTITY PROFILE</p>
+                    <h1 id="person-detail-title">Identity Details</h1>
+                </div>
+                <button type="button" class="dialog-close" data-close-dialog="person-detail-modal" aria-label="Close Identity Details dialog">×</button>
+            </div>
+
+            <div id="person-detail-meta" class="detail-meta-grid"></div>
+
+            <div class="detail-section-head">
+                <h2>Enrolled Face Images</h2>
+                <button type="button" id="detail-add-images-btn" class="btn btn-primary btn-compact">
+                    <svg class="ico" width="14" height="14" aria-hidden="true"><use href="#ico-plus" /></svg>
+                    Upload Images
+                </button>
+            </div>
+
+            <div id="person-detail-images" class="enrolled-gallery">
+                <p class="empty">Loading enrolled faces...</p>
+            </div>
         </div>
+    </dialog>
 
-    </div>
+    <!-- UPLOAD FACE IMAGES DIALOG -->
+    <dialog id="person-upload-modal" class="modal-dialog" closedby="any" aria-labelledby="person-upload-title">
+        <div class="dialog-surface">
+            <div class="dialog-header">
+                <div>
+                    <p class="eyebrow">FACE ENROLLMENT</p>
+                    <h1 id="person-upload-title">Add Face Images</h1>
+                </div>
+                <button type="button" class="dialog-close" data-close-dialog="person-upload-modal" aria-label="Close Upload Face Images dialog">×</button>
+            </div>
 
-</div>
+            <form id="person-upload-form" novalidate>
+                <p id="person-upload-subtitle" class="dialog-subtitle"></p>
 
+                <div class="form-field">
+                    <label for="person-images-input">Select Face Images <span aria-hidden="true">*</span></label>
+                    <span id="person-upload-hint" class="field-hint">JPEG, PNG, or WebP. One clear face per photo is recommended.</span>
+                    <input
+                        type="file"
+                        id="person-images-input"
+                        name="images"
+                        accept="image/jpeg,image/png,image/webp"
+                        multiple
+                        required
+                        autofocus
+                        aria-describedby="person-upload-hint"
+                    >
+                </div>
 
-<script src="/static/app.js"></script>
+                <div id="person-upload-preview" class="upload-preview"></div>
+                <div id="person-upload-status" class="upload-status" role="status" aria-live="polite"></div>
 
+                <div class="dialog-actions">
+                    <button type="button" class="btn btn-secondary" data-close-dialog="person-upload-modal">Cancel</button>
+                    <button type="submit" id="person-upload-submit" class="btn btn-primary">Upload &amp; Enroll</button>
+                </div>
+            </form>
+        </div>
+    </dialog>
+
+    <!-- SNAPSHOT PREVIEW DIALOG -->
+    <dialog id="snapshot-modal" class="modal-dialog modal-dialog-wide" closedby="any" aria-labelledby="snapshot-modal-title">
+        <div class="dialog-surface">
+            <div class="dialog-header">
+                <div>
+                    <p class="eyebrow">EVENT SNAPSHOT</p>
+                    <h1 id="snapshot-modal-title">Detection Preview</h1>
+                </div>
+                <button type="button" class="dialog-close" data-close-dialog="snapshot-modal" aria-label="Close Snapshot Preview dialog">×</button>
+            </div>
+
+            <figure class="snapshot-figure">
+                <div class="snapshot-frame">
+                    <img id="snapshot-image" src="" alt="Captured event snapshot">
+                    <span class="snapshot-watermark" aria-hidden="true">SURVILAI · EVENT CAPTURE</span>
+                </div>
+                <figcaption id="snapshot-info" class="snapshot-meta"></figcaption>
+            </figure>
+        </div>
+    </dialog>
+
+    <!-- CONFIRM ACTION DIALOG -->
+    <dialog id="confirm-modal" class="modal-dialog" closedby="any" aria-labelledby="confirm-modal-title">
+        <div class="dialog-surface">
+            <div class="dialog-header">
+                <div>
+                    <p class="eyebrow">CONFIRM ACTION</p>
+                    <h1 id="confirm-modal-title">Confirm</h1>
+                </div>
+                <button type="button" class="dialog-close" data-close-dialog="confirm-modal" aria-label="Close confirmation dialog">×</button>
+            </div>
+            <p id="confirm-modal-message" class="confirm-message"></p>
+            <form method="dialog" class="dialog-actions">
+                <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+                <button type="submit" value="confirm" id="confirm-modal-accept" class="btn btn-danger">Confirm</button>
+            </form>
+        </div>
+    </dialog>
+
+    <script src="/static/app.js"></script>
 </body>
 </html>
