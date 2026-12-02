@@ -485,10 +485,14 @@ function selectCamera(id) {
     const isConnected = Boolean(camera.enabled && (!worker || worker.connected));
     statusDot.classList.toggle("offline", !isConnected);
 
-    if (camera.enabled) {
-        const feedUrl = `/video_feed/${camera.id}`;
-        if (stream.getAttribute("src") !== feedUrl) {
-            stream.setAttribute("src", feedUrl);
+    const placeholderTitle = placeholder.querySelector("strong");
+    const placeholderText = placeholder.querySelector("span");
+
+    if (isConnected) {
+        const currentFeedCam = stream.dataset.cameraId;
+        if (currentFeedCam !== String(camera.id) || !stream.getAttribute("src")) {
+            stream.dataset.cameraId = String(camera.id);
+            stream.setAttribute("src", `/video_feed/${camera.id}?t=${Date.now()}`);
         }
         stream.hidden = false;
         placeholder.hidden = true;
@@ -503,21 +507,40 @@ function selectCamera(id) {
         removeBtn.disabled = false;
     } else {
         stream.removeAttribute("src");
+        delete stream.dataset.cameraId;
         stream.hidden = true;
         placeholder.hidden = false;
         liveBadge.hidden = true;
         hudMetrics.hidden = true;
         fullscreenBtn.disabled = true;
         removeBtn.disabled = false;
+
+        if (!camera.enabled) {
+            if (placeholderTitle) placeholderTitle.textContent = "Camera disabled";
+            if (placeholderText) placeholderText.textContent = "This camera is disabled in the database.";
+        } else if (worker && worker.last_error) {
+            if (placeholderTitle) placeholderTitle.textContent = "Stream unavailable";
+            if (placeholderText) placeholderText.textContent = worker.last_error;
+        } else {
+            if (placeholderTitle) placeholderTitle.textContent = "Connecting to camera";
+            if (placeholderText) placeholderText.textContent = "Waiting for initial decoded video frame...";
+        }
     }
 }
 
 function clearSelectedCamera() {
     const stream = document.getElementById("selected-camera-stream");
+    const placeholder = document.getElementById("preview-placeholder");
     stream.removeAttribute("src");
+    delete stream.dataset.cameraId;
     stream.hidden = true;
 
-    document.getElementById("preview-placeholder").hidden = false;
+    const placeholderTitle = placeholder.querySelector("strong");
+    const placeholderText = placeholder.querySelector("span");
+    if (placeholderTitle) placeholderTitle.textContent = "No active viewport";
+    if (placeholderText) placeholderText.textContent = "Select or add a camera to view annotated live detections.";
+
+    placeholder.hidden = false;
     document.getElementById("preview-live-badge").hidden = true;
     document.getElementById("preview-hud-metrics").hidden = true;
     document.getElementById("selected-camera-name").textContent = "Select a camera";
@@ -1155,6 +1178,19 @@ function init() {
         if (!stream || !stream.src) return;
         if (stream.requestFullscreen) stream.requestFullscreen();
         else if (stream.webkitRequestFullscreen) stream.webkitRequestFullscreen();
+    });
+
+    const streamEl = document.getElementById("selected-camera-stream");
+    streamEl.addEventListener("error", () => {
+        const camId = state.selectedCameraId;
+        if (!camId || streamEl.hidden) return;
+        streamEl.removeAttribute("src");
+        delete streamEl.dataset.cameraId;
+        window.setTimeout(() => {
+            if (Number(state.selectedCameraId) === Number(camId)) {
+                selectCamera(camId);
+            }
+        }, 2500);
     });
 
     document.getElementById("selected-remove-btn").addEventListener("click", () => {

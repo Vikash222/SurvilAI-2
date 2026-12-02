@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import atexit
+import hmac
 import os
 import threading
 import uuid
 from pathlib import Path
+
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 import cv2
 import numpy as np
@@ -17,7 +20,7 @@ load_dotenv()
 
 from survildb.database import SurvilDB
 from survilai.live_recognition import LiveRecognizer, resolve_ort_providers
-from survilai.runtime.workers import CameraManager
+from survilai.runtime.workers import CameraManager, mask_rtsp_credentials
 from .camera_stream import CameraStream
 
 
@@ -55,6 +58,25 @@ def create_app(
     app.extensions["recognizer"] = shared_recognizer
     app.extensions["camera_manager"] = camera_manager
 
+    auth_password = os.getenv("SURVILAI_DASHBOARD_PASSWORD", "")
+    auth_user = os.getenv("SURVILAI_DASHBOARD_USER", "admin")
+    if auth_password:
+        @app.before_request
+        def require_basic_auth():
+            auth = request.authorization
+            if (
+                auth is None
+                or not auth.username
+                or not auth.password
+                or not hmac.compare_digest(auth.username, auth_user)
+                or not hmac.compare_digest(auth.password, auth_password)
+            ):
+                return Response(
+                    "Authentication required",
+                    401,
+                    {"WWW-Authenticate": 'Basic realm="SurvilAI"'},
+                )
+
     if start_workers:
         camera_manager.sync_with_db()
         atexit.register(camera_manager.stop_all)
@@ -83,6 +105,7 @@ def create_app(
                 "providers": shared_recognizer.engine.active_providers or resolve_ort_providers(),
                 "active_workers": active_workers,
                 "legacy_embeddings": shared_recognizer.legacy_embedding_count,
+                "auth_enabled": bool(auth_password),
             }
         )
 
@@ -109,6 +132,7 @@ def create_app(
         payload = []
         for row in rows:
             item = dict(row)
+            item["source"] = mask_rtsp_credentials(str(item["source"]))
             item["worker"] = statuses.get(int(row["id"]))
             payload.append(item)
         return jsonify(payload)
@@ -341,4 +365,6 @@ app = create_app(start_workers=_should_autostart())
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    host = os.getenv("SURVILAI_HOST", "0.0.0.0")
+    port = int(os.getenv("SURVILAI_PORT", "5001"))
+    app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)

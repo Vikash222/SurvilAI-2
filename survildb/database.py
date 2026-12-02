@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -103,12 +103,11 @@ class SurvilDB:
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
 
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=30.0)
         conn.row_factory = sqlite3.Row
 
-        conn.execute(
-            "PRAGMA foreign_keys = ON"
-        )
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
 
         try:
             yield conn
@@ -124,6 +123,8 @@ class SurvilDB:
     def init_schema(self) -> None:
 
         with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(SCHEMA)
 
     # =========================
@@ -494,3 +495,65 @@ class SurvilDB:
                     ),
                 ).lastrowid
             )
+
+    def prune_old_events(
+        self,
+        retention_days: int = 30,
+        snapshot_dir: str | Path | None = None,
+        max_events: int | None = 50000,
+    ) -> dict[str, int]:
+        """Remove expired events, audit logs, and orphaned snapshot files for 24x7 operation."""
+        snapshot_paths: list[str] = []
+        events_deleted = 0
+        audit_deleted = 0
+
+        with self.connect() as conn:
+            if retention_days > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=int(retention_days))).isoformat()
+                rows = conn.execute(
+                    "SELECT id, snapshot_path FROM events WHERE occurred_at < ?",
+                    (cutoff,),
+                ).fetchall()
+                if rows:
+                    snapshot_paths.extend(str(r["snapshot_path"]) for r in rows if r["snapshot_path"])
+                    cur = conn.execute("DELETE FROM events WHERE occurred_at < ?", (cutoff,))
+                    events_deleted += max(0, cur.rowcount)
+
+                audit_cur = conn.execute("DELETE FROM audit_logs WHERE created_at < ?", (cutoff,))
+                audit_deleted += max(0, audit_cur.rowcount)
+
+            if max_events is not None and max_events > 0:
+                overflow_rows = conn.execute(
+                    """
+                    SELECT id, snapshot_path FROM events
+                    WHERE id NOT IN (
+                        SELECT id FROM events ORDER BY occurred_at DESC, id DESC LIMIT ?
+                    )
+                    """,
+                    (int(max_events),),
+                ).fetchall()
+                if overflow_rows:
+                    snapshot_paths.extend(
+                        str(r["snapshot_path"]) for r in overflow_rows if r["snapshot_path"]
+                    )
+                    ids = [(int(r["id"]),) for r in overflow_rows]
+                    conn.executemany("DELETE FROM events WHERE id = ?", ids)
+                    events_deleted += len(ids)
+
+        snapshots_deleted = 0
+        if snapshot_dir is not None and snapshot_paths:
+            root = Path(snapshot_dir).resolve()
+            for rel in snapshot_paths:
+                target = (root / Path(rel).name).resolve()
+                if root in target.parents and target.is_file():
+                    try:
+                        target.unlink(missing_ok=True)
+                        snapshots_deleted += 1
+                    except OSError:
+                        pass
+
+        return {
+            "events_deleted": events_deleted,
+            "audit_deleted": audit_deleted,
+            "snapshots_deleted": snapshots_deleted,
+        }

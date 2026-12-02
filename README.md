@@ -57,13 +57,13 @@ On first run, InsightFace loads the `buffalo_l` models from `~/.insightface/mode
 python run_dashboard.py
 ```
 
-Or bind to all interfaces on port `5000`:
+Or bind to all interfaces on port `5001`:
 
 ```bash
 python -m dashboard.app
 ```
 
-Open **http://127.0.0.1:5000** in your browser:
+Open **http://127.0.0.1:5001** in your browser:
 1. Click **+ Add Camera** and enter a camera name and source (`0` for your local webcam, a video file path, or an `rtsp://...` URL).
 2. Click **+ Add Person** to create an identity, then click **Upload** to enroll 5–8 clear photos across angles and lighting conditions.
 3. Click **Manage** on any person to inspect or remove individual enrolled face images.
@@ -124,6 +124,30 @@ python -m survildb.cli --db data/survilai.db events
 | `SURVILAI_SNAPSHOT_ENABLED` | `0` | Set to `1` to save annotated JPEG snapshots on events |
 | `SURVILAI_SNAPSHOT_DIR` | `snapshots` | Directory for saved event snapshots |
 | `SURVILAI_ENROLLMENT_DIR` | `my_photos` | Directory for uploaded enrollment images |
+| `SURVILAI_WATCHDOG_TIMEOUT` | `20.0` | Seconds without frames before restarting a stalled worker |
+| `SURVILAI_EVENT_RETENTION_DAYS` | `30` | Automatically prune events and snapshots older than N days (`0` disables) |
+| `SURVILAI_MAX_EVENTS` | `50000` | Maximum retained `events` rows before oldest records are pruned |
+| `SURVILAI_RTSP_FPS` | `15` | Target ffmpeg decode FPS cap for RTSP cameras (`0` keeps full camera FPS) |
+| `SURVILAI_RTSP_MAX_WIDTH` | `1280` | Max decoded frame width for RTSP cameras to keep latency low (`0` keeps native resolution) |
+| `SURVILAI_RTSP_THREADS` | `2` | Decoder threads per RTSP `ffmpeg` process (keeps multi-camera CPU stable) |
+| `SURVILAI_DASHBOARD_USER` | `admin` | HTTP Basic Auth username when dashboard auth is enabled |
+| `SURVILAI_DASHBOARD_PASSWORD` | _(unset)_ | Set a password to protect all dashboard pages and APIs with HTTP Basic Auth |
+| `SURVILAI_HOST` | `127.0.0.1` | Bind host for `run_dashboard.py` (`0.0.0.0` exposes on LAN) |
+| `SURVILAI_PORT` | `5001` | Dashboard HTTP port (`5001` avoids macOS AirPlay Receiver on `5000`) |
+
+---
+
+## 24x7 Production & Hardening
+
+- **SQLite WAL & Retention:** `SurvilDB` opens SQLite with `WAL` journaling and a 30s `busy_timeout`. `CameraManager` runs a background maintenance loop that automatically restarts stalled RTSP streams (`SURVILAI_WATCHDOG_TIMEOUT`) and prunes expired events, audit rows, and snapshots (`SURVILAI_EVENT_RETENTION_DAYS`, `SURVILAI_MAX_EVENTS`).
+- **RTSP Security & Auth:** `/api/cameras` masks embedded `rtsp://user:pass@host/...` passwords automatically. Set `SURVILAI_DASHBOARD_PASSWORD` in `.env` before exposing the dashboard beyond localhost.
+- **macOS `launchd` Auto-Start:** Generate a user `LaunchAgent` plist (auto-starts at login and restarts on crash, logging under `logs/`):
+
+```bash
+python scripts/generate_launchd_plist.py --python "$(which python3)"
+# Or write directly to ~/Library/LaunchAgents/com.survilai.dashboard.plist:
+python scripts/generate_launchd_plist.py --python "$(which python3)" --install
+```
 
 ---
 
