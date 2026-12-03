@@ -39,34 +39,87 @@ Webcam / Video / RTSP
 
 ---
 
-## Quick Start
+## Quick Start (New Laptop Setup)
 
-### 1. Environment Setup (Python 3.11+)
+Follow these steps to install and open **SurvilAI-2** on a fresh macOS, Windows, or Linux machine.
+
+### Step 1: Install Prerequisites
+
+1. **Git** and **Python 3.11** (recommended for `insightface` and `onnxruntime` wheel compatibility).
+2. **FFmpeg** (required for reliable, low-latency H.264/HEVC `rtsp://` IP camera decoding):
+   - **macOS:** `brew install ffmpeg`
+   - **Windows (PowerShell):** `winget install Gyan.FFmpeg` *(open a new terminal afterward so `ffmpeg` is on `PATH`)*
+   - **Ubuntu / Debian:** `sudo apt update && sudo apt install -y ffmpeg`
+
+### Step 2: Clone the Repository
 
 ```bash
+git clone https://github.com/Vikash222/SurvilAI-2.git
+cd SurvilAI-2
+```
+
+### Step 3: Create Virtual Environment & Install Dependencies
+
+**macOS / Linux:**
+```bash
 python3.11 -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
+source .venv/bin/activate
+pip install --upgrade pip
 pip install -r requirements-phase10.txt
 ```
 
-On first run, InsightFace loads the `buffalo_l` models from `~/.insightface/models/buffalo_l` (already cached locally after initial download).
+**Windows (PowerShell):**
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements-phase10.txt
+```
 
-### 2. Run the Dashboard
+> **Note (Windows):** If `insightface` fails to build from source, install Microsoft C++ Build Tools and retry `pip install -r requirements-phase10.txt`.
+
+### Step 4: Create `.env` Configuration (Optional)
+
+Create a `.env` file in the project root (`SurvilAI-2/.env`):
+
+```env
+SURVILAI_PORT=5001
+SURVILAI_SNAPSHOT_ENABLED=0
+SURVILAI_SNAPSHOT_DIR=snapshots
+# Optional HTTP Basic Auth (recommended if exposing beyond localhost)
+# SURVILAI_DASHBOARD_USER=admin
+# SURVILAI_DASHBOARD_PASSWORD=change-me
+```
+
+Set `SURVILAI_SNAPSHOT_ENABLED=1` if you want annotated `.jpg` snapshots saved under `snapshots/` on every detection event.
+
+### Step 5: Start the Dashboard
 
 ```bash
 python run_dashboard.py
 ```
 
-Or bind to all interfaces on port `5001`:
+Or bind to all network interfaces (`0.0.0.0:5001`) so other devices on your LAN can open it:
 
 ```bash
 python -m dashboard.app
 ```
 
+> **First run:** Ensure internet access is enabled once so InsightFace can download the `buffalo_l` model pack into `~/.insightface/models/buffalo_l`. Afterward, the platform runs offline.
+
+### Step 6: Open in Browser & Configure
+
 Open **http://127.0.0.1:5001** in your browser:
-1. Click **+ Add Camera** and enter a camera name and source (`0` for your local webcam, a video file path, or an `rtsp://...` URL).
+1. Click **+ Add Camera** and enter a camera name and source (`0` for your local webcam, a video file path, or an `rtsp://user:password@ip/Streaming/Channels/101` URL).
 2. Click **+ Add Person** to create an identity, then click **Upload** to enroll 5–8 clear photos across angles and lighting conditions.
 3. Click **Manage** on any person to inspect or remove individual enrolled face images.
+
+### Step 7: Moving Data From Another Laptop (Optional)
+
+To reuse existing cameras and enrolled faces on a new laptop without re-enrolling, stop the app and copy these items into the new `SurvilAI-2/` folder:
+- `data/survilai.db`
+- `my_photos/`
+- `.env` (optional)
 
 ---
 
